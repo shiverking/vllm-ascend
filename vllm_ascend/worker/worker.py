@@ -644,6 +644,11 @@ class NPUWorker(WorkerBase):
         if self.profiler is not None:
             self.profiler.step()
 
+        # A deployment runner may read this extension directly, but upstream
+        # v0.23 scheduler outputs have no fixed-prefix copy tasks.
+        if not hasattr(scheduler_output, "fixed_prefix_copies"):
+            scheduler_output.fixed_prefix_copies = []  # type: ignore[attr-defined]
+
         output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
             return output

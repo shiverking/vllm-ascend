@@ -1010,3 +1010,35 @@ class TestNPUPlatform(TestBase):
             self.platform.get_static_graph_wrapper_cls(),
             "vllm_ascend.compilation.acl_graph.ACLGraphWrapper",
         )
+
+
+@pytest.mark.parametrize("use_legacy_config", [False, True])
+def test_qwen3_asr_audio_graph_unified_config(use_legacy_config):
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.architecture = "Qwen3ASRForConditionalGeneration"
+    compilation = config.compilation_config
+    compilation.cudagraph_mm_encoder = False
+    compilation.encoder_cudagraph_token_budgets = []
+    compilation.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    sizes = [26, 52, 78, 104, 156, 208, 312, 416]
+
+    if use_legacy_config:
+        compilation.cudagraph_mm_encoder = True
+        compilation.encoder_cudagraph_token_budgets = sizes.copy()
+    else:
+        config.additional_config["audio_encoder_aclgraph_sizes"] = [*reversed(sizes), sizes[0]]
+
+    with patch("vllm_ascend.platform.is_310p", return_value=True):
+        NPUPlatform._configure_qwen3_asr_audio_graph(config)
+    assert compilation.cudagraph_mm_encoder
+    assert compilation.encoder_cudagraph_token_budgets == sizes
+    assert compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+
+    config.additional_config["audio_encoder_aclgraph_sizes"] = [52]
+    with pytest.raises(ValueError, match="conflicts with"):
+        NPUPlatform._configure_qwen3_asr_audio_graph(config)
+
+    config.additional_config["audio_encoder_aclgraph_sizes"] = []
+    compilation.encoder_cudagraph_token_budgets = []
+    NPUPlatform._configure_qwen3_asr_audio_graph(config)
+    assert not compilation.cudagraph_mm_encoder

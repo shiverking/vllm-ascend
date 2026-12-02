@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -801,6 +802,35 @@ class TestNPUWorker(TestBase):
             # Verify call
             worker.model_runner.execute_model.assert_called_once_with(mock_scheduler_output, None)
             self.assertEqual(result, mock_model_output)
+
+    def test_execute_model_accepts_scheduler_without_fixed_prefix_copies(self):
+        from vllm.v1.core.sched.output import SchedulerOutput
+
+        from vllm_ascend.worker.worker import NPUWorker
+
+        worker = SimpleNamespace(
+            log_memory_stats=MagicMock(), _pp_send_work=[], profiler=None, model_runner=MagicMock()
+        )
+        consumed_tasks = []
+
+        def execute_model(output, intermediate_tensors):
+            if output.fixed_prefix_copies:
+                consumed_tasks.extend(output.fixed_prefix_copies)
+
+        worker.model_runner.execute_model.side_effect = execute_model
+        with patch(
+            "vllm_ascend.worker.worker.get_ascend_config", return_value=SimpleNamespace(msmonitor_use_daemon=False)
+        ):
+            output = SchedulerOutput.make_empty()
+            self.assertIsNone(NPUWorker.execute_model(worker, output))
+            self.assertEqual(output.fixed_prefix_copies, [])
+            self.assertEqual(consumed_tasks, [])
+
+            tasks = [(1, 2)]
+            output.fixed_prefix_copies = tasks
+            self.assertIsNone(NPUWorker.execute_model(worker, output))
+            self.assertIs(output.fixed_prefix_copies, tasks)
+            self.assertEqual(consumed_tasks, tasks)
 
     def test_execute_model_calls_profiler_step_when_enabled(self):
         """Test execute_model steps the profiler before model execution."""

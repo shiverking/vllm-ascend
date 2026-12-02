@@ -853,8 +853,6 @@ class NPUModelRunner310(NPUModelRunner):
         assert layer_names == set(kv_cache.keys()), "Some layers are not correctly initialized"
         return kv_cache
 
-    # Override this function because of tensor.copy_(other) accuracy issue.
-    # TODO: This override will be removed after tensor.copy_(other) accuracy issue is resolved.
     def _prepare_input_ids(
         self,
         scheduler_output: SchedulerOutput,
@@ -912,10 +910,11 @@ class NPUModelRunner310(NPUModelRunner):
         if num_common_tokens == 0:
             return
         if indices_match and max_flattened_index == (num_common_tokens - 1):
-            # NOTE: Override the copy_ function here
-            indices = torch.arange(num_common_tokens, device=self.input_ids.gpu.device)
+            # Avoid the IndexPut path and the earlier copy_ accuracy issue on 310P.
+            input_ids = self.input_ids.gpu
+            indices = torch.arange(num_common_tokens, device=input_ids.device)
             source = self.input_batch.prev_sampled_token_ids[:num_common_tokens, 0]
-            self.input_ids.gpu.index_copy_(0, indices, source)
+            input_ids.scatter_(0, indices, source.to(dtype=input_ids.dtype))
             if self.enable_prompt_embeds:
                 self.is_token_ids.gpu[:num_common_tokens] = True
             return
