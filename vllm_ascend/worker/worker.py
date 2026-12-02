@@ -696,6 +696,13 @@ class NPUWorker(WorkerBase):
         with context, set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model()
 
+        extension = self.vllm_config.parallel_config.worker_extension_cls
+        is_qwen3_ctc = isinstance(extension, str) and extension.rpartition(".")[0].rpartition(".")[2] == "qwen3_asr_ctc"
+        if is_qwen3_ctc or callable(getattr(self, "rag_prepare_audio", None)):
+            from vllm_ascend.worker.qwen3_audio_encoder_graph import install_qwen3_audio_ctc_compat
+
+            install_qwen3_audio_ctc_compat(self.model_runner)
+
         if self.vllm_config.weight_transfer_config is not None:
             from vllm.distributed.weight_transfer.factory import (
                 WeightTransferEngineFactory,

@@ -396,6 +396,11 @@ class Qwen3AudioEncoderGraphPool:
     @torch.inference_mode()
     def execute(self, mm_kwargs: dict[str, Any]) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         """Return per-audio projected embeddings and normalized encoder features."""
+        (projected, hidden), item_lengths = self._execute_packed(mm_kwargs)
+        return list(projected.split(item_lengths, dim=0)), list(hidden.split(item_lengths, dim=0))
+
+    def _execute_packed(self, mm_kwargs: dict[str, Any]) -> tuple[AudioEncoderOutputs, list[int]]:
+        """Return both packed outputs and their per-audio lengths without extra copies."""
         self._calls += 1
         gather_indices = None
         if self.gather:
@@ -459,4 +464,39 @@ class Qwen3AudioEncoderGraphPool:
             self.gather and bool(graph_chunks),
             hidden_states.shape[0],
         )
-        return list(projected.split(item_lengths, dim=0)), list(hidden.split(item_lengths, dim=0))
+        return (projected, hidden), item_lengths
+
+
+def install_qwen3_audio_ctc_compat(model_runner: Any) -> None:
+    """Keep the legacy CTC worker's audio tower contract on this instance only."""
+    tower = getattr(model_runner.get_model(), "audio_tower", None)
+    if not (
+        callable(getattr(tower, "_prepare_encoder_body_inputs", None))
+        and callable(getattr(tower, "_forward_encoder_body", None))
+    ):
+        return
+
+    @torch.inference_mode()
+    def forward(
+        input_features: torch.Tensor,
+        feature_lens: torch.Tensor,
+        aftercnn_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        # The CTC RPC consumes this field synchronously on its worker. Clear it
+        # before launching work so a failed call cannot expose a previous result.
+        tower._ctc_hidden = None
+        manager = getattr(model_runner, "encoder_cudagraph_manager", None)
+        pool = getattr(manager, "_qwen_audio_pool", None)
+        if pool is not None and pool._stream is not None:
+            (projected, hidden), _ = pool._execute_packed(
+                {"input_audio_features": input_features, "audio_feature_lengths": feature_lens}
+            )
+        else:
+            body_inputs = tower._prepare_encoder_body_inputs(input_features, feature_lens, aftercnn_lens)
+            projected, hidden = tower._forward_encoder_body(*body_inputs)
+        tower._ctc_hidden = hidden
+        return projected
+
+    tower._ctc_hidden = None
+    tower.forward = forward
+    logger.info("[AUDIO_ENCODER_CTC] legacy dual-output compatibility enabled")

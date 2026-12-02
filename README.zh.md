@@ -122,6 +122,9 @@ Body 图按完整 Attention 序列分块，将每块向上填充到可用图尺�
 超过最大图尺寸的单条 Attention 序列走 eager。310P 会忽略非空的 CNN 图和图内 gather 配置并发出提示。
 
 两款设备的 Body 默认产出投影和 `ln_post` 特征。图池按音频拆分两路输出，转写接口消费投影。
+使用旧版 Qwen3-ASR CTC Worker 扩展时，无需另加双输出 patch 或修改 RPC。
+`audio_tower(...)` 仍返回投影，旧 RPC 在同一次调用中从 `audio_tower._ctc_hidden` 读取打包后的 `ln_post` 特征。
+启动日志 `[AUDIO_ENCODER_CTC] legacy dual-output compatibility enabled` 表示兼容层已安装；是否实际重放仍看下方的 `graph_used`。
 
 服务启动后可发送转写请求验证命中。
 

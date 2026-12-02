@@ -1036,6 +1036,27 @@ class TestNPUWorker(TestBase):
             # Verify calls
             worker.model_runner.load_model.assert_called_once()
 
+    @patch("vllm_ascend.worker.qwen3_audio_encoder_graph.install_qwen3_audio_ctc_compat")
+    def test_load_model_installs_legacy_ctc_compat_only_for_ctc_extension(self, install_compat):
+        from vllm_ascend.worker.worker import NPUWorker
+
+        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
+            worker = NPUWorker()
+            worker.model_runner = MagicMock()
+            worker.vllm_config = MagicMock()
+            worker.vllm_config.model_config.enable_sleep_mode = False
+            worker.vllm_config.weight_transfer_config = None
+
+            worker.vllm_config.parallel_config.worker_extension_cls = "example.other.WorkerExtension"
+            worker.load_model()
+            install_compat.assert_not_called()
+
+            worker.vllm_config.parallel_config.worker_extension_cls = (
+                "qwen_asr.vllm_backend.qwen3_asr_ctc.CtcWorkerExtension"
+            )
+            worker.load_model()
+            install_compat.assert_called_once_with(worker.model_runner)
+
     @patch("vllm_ascend.worker.worker.CaMemAllocator")
     def test_load_model_sleep_mode_assertion_error(self, mock_allocator_class):
         """Test load_model method - assertion error in sleep mode"""

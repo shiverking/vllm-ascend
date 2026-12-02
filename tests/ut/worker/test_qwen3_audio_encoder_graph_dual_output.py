@@ -8,6 +8,7 @@ import torch
 from vllm_ascend.worker.qwen3_audio_encoder_graph import (
     FixedAudioEncoderGraph,
     Qwen3AudioEncoderGraphPool,
+    install_qwen3_audio_ctc_compat,
     plan_audio_graph_chunks,
 )
 
@@ -108,3 +109,42 @@ def test_audio_graph_pool_splits_both_outputs_per_item(monkeypatch):
     for items, whole in ((projected_items, projected), (hidden_items, hidden)):
         torch.testing.assert_close(items[0], whole[:3])
         torch.testing.assert_close(items[1], whole[3:])
+
+
+@pytest.mark.parametrize("pool_state", ["disabled", "uncaptured", "captured"])
+def test_legacy_ctc_tower_returns_projection_and_exposes_current_hidden(pool_state):
+    model = _mock_audio_model()
+    tower = model.audio_tower
+    states = torch.arange(12, dtype=torch.float16).reshape(6, 2)
+    lengths = torch.tensor([20, 20], dtype=torch.long)
+    aftercnn_lens = torch.tensor([3, 3], dtype=torch.long)
+    tower._prepare_encoder_body_inputs = Mock(return_value=(states, None, None, None))
+    expected_projected, expected_hidden = _encoder_outputs(states)
+    pool = Mock(_stream=object() if pool_state == "captured" else None)
+    pool._execute_packed.return_value = (expected_projected, expected_hidden), [3, 3]
+    runner = SimpleNamespace(get_model=lambda: model, encoder_cudagraph_manager=None)
+    install_qwen3_audio_ctc_compat(runner)
+    if pool_state != "disabled":
+        runner.encoder_cudagraph_manager = SimpleNamespace(_qwen_audio_pool=pool)
+
+    assert tower._ctc_hidden is None
+    projected = tower.forward(states, feature_lens=lengths, aftercnn_lens=aftercnn_lens)
+    torch.testing.assert_close(projected, expected_projected)
+    torch.testing.assert_close(tower._ctc_hidden, expected_hidden)
+
+    if pool_state == "captured":
+        pool._execute_packed.assert_called_once_with({"input_audio_features": states, "audio_feature_lengths": lengths})
+        tower._prepare_encoder_body_inputs.assert_not_called()
+        tower._forward_encoder_body.assert_not_called()
+        assert tower._ctc_hidden is expected_hidden  # No split or concatenation.
+        failing_path = pool._execute_packed
+    else:
+        pool._execute_packed.assert_not_called()
+        tower._prepare_encoder_body_inputs.assert_called_once_with(states, lengths, aftercnn_lens)
+        tower._forward_encoder_body.assert_called_once_with(states, None, None, None)
+        failing_path = tower._forward_encoder_body
+
+    failing_path.side_effect = RuntimeError("encoder failure")
+    with pytest.raises(RuntimeError, match="encoder failure"):
+        tower.forward(states, lengths, aftercnn_lens)
+    assert tower._ctc_hidden is None
