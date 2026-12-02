@@ -31,7 +31,7 @@ from vllm.v1.attention.backends.utils import (
     mamba_get_block_table_tensor,
     split_decodes_and_prefills,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
 from vllm_ascend.ops.triton.fla.utils import (
     prepare_chunk_indices,
@@ -231,6 +231,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        assert isinstance(kv_cache_spec, MambaSpec)
+        # LeapQuant stores uint8 packets and skips dummy rows by slot ID.
+        self.non_spec_decode_pad_slot = PAD_SLOT_ID if kv_cache_spec.dtypes[-1] == torch.uint8 else NULL_BLOCK_ID
         sequence_index_capacity = max(
             self.vllm_config.scheduler_config.max_num_seqs,
             self.decode_cudagraph_max_bs,
@@ -344,7 +347,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         assert num_decode_tokens <= graph_batch_size
 
         padded_state_indices = self.non_spec_state_indices_tensor[:graph_batch_size]
-        padded_state_indices[num_decode_tokens:].fill_(NULL_BLOCK_ID)
+        padded_state_indices[num_decode_tokens:].fill_(self.non_spec_decode_pad_slot)
         padded_state_indices[:num_decode_tokens].copy_(
             state_indices[:num_decode_tokens],
             non_blocking=True,

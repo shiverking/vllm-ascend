@@ -9,7 +9,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.fla.ops import index as _fla_index
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
@@ -179,6 +179,7 @@ def _make_builder(
     num_speculative_blocks: int = 0,
     cudagraph_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     prefill_context_parallel_size: int = 1,
+    state_dtype: torch.dtype = torch.float32,
 ):
     vllm_config = _make_vllm_config(
         num_heads=num_heads,
@@ -190,7 +191,7 @@ def _make_builder(
     spec = MambaSpec(
         block_size=block_size,
         shapes=((1,), (1,)),
-        dtypes=(torch.float32,),
+        dtypes=(torch.float32, state_dtype),
         mamba_cache_mode=mamba_cache_mode,
         num_speculative_blocks=num_speculative_blocks,
     )
@@ -669,19 +670,24 @@ def test_full_graph_without_runtime_spec_resets_captured_spec_inputs():
 
 
 @pytest.mark.parametrize(
-    ("num_speculative_tokens", "num_decode_draft_tokens_cpu"),
+    ("num_speculative_tokens", "num_decode_draft_tokens_cpu", "state_dtype", "pad_slot"),
     [
-        pytest.param(0, None, id="without_mtp"),
+        pytest.param(0, None, torch.float32, NULL_BLOCK_ID, id="without_mtp"),
         pytest.param(
             3,
             torch.full((4,), -1, dtype=torch.int32),
+            torch.float32,
+            NULL_BLOCK_ID,
             id="mtp_without_spec_requests",
         ),
+        pytest.param(0, None, torch.uint8, PAD_SLOT_ID, id="leapquant"),
     ],
 )
 def test_full_graph_non_spec_metadata_nulls_padded_state_indices(
     num_speculative_tokens: int,
     num_decode_draft_tokens_cpu: torch.Tensor | None,
+    state_dtype: torch.dtype,
+    pad_slot: int,
 ):
     batch_spec = BatchSpec(
         seq_lens=[1, 1, 0, 0],
@@ -695,12 +701,13 @@ def test_full_graph_non_spec_metadata_nulls_padded_state_indices(
     )
     # PCP leaves padded block-table rows untouched. Model the stale valid
     # state slots that can remain there after the preceding decode batch.
-    common_attn_metadata.block_table_tensor[:, 0] = torch.tensor([10, 11, 98, 99])
+    common_attn_metadata.block_table_tensor[:, 0] = torch.tensor([0, 11, 98, 99])
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=num_speculative_tokens,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        state_dtype=state_dtype,
     )
     builder.non_spec_state_indices_tensor.fill_(77)
     builder.non_spec_query_start_loc.fill_(77)
@@ -720,7 +727,7 @@ def test_full_graph_non_spec_metadata_nulls_padded_state_indices(
     )
     assert torch.equal(
         attn_metadata.non_spec_state_indices_tensor,
-        torch.tensor([10, 11, 0, 0], dtype=torch.int32),
+        torch.tensor([0, 11, pad_slot, pad_slot], dtype=torch.int32),
     )
     decode_metadata = attn_metadata.non_spec_decode_metadata
     conv1d_metadata = decode_metadata.causal_conv1d

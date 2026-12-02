@@ -8,7 +8,7 @@ from vllm.model_executor.models.config import MambaModelConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
 
-from vllm_ascend.ops.leapquant_config import LeapQuantConfig
+from vllm_ascend.ops.leapquant_config import GDN_HEAD_DIM, LeapQuantConfig
 from vllm_ascend.ops.leapquant_native import SERVING_PACKET_BYTES
 
 
@@ -46,13 +46,17 @@ def verify_and_update_config(cls, vllm_config) -> None:
         vllm_config
     )
     logger.debug("Using kv store: %s", using_kv_store_with_hybrid)
+    leapquant = LeapQuantConfig.from_vllm_config(vllm_config)
+    cache_config = vllm_config.cache_config
+    if leapquant.enabled and cache_config.enable_prefix_caching and cache_config.mamba_cache_mode == "none":
+        cache_config.mamba_cache_mode = "align"
     # Enable FULL_AND_PIECEWISE by default
     MambaModelConfig.verify_and_update_config(vllm_config)
 
-    leapquant = LeapQuantConfig.from_vllm_config(vllm_config)
-    cache_config = vllm_config.cache_config
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
+    if leapquant.enabled and cache_config.mamba_cache_mode == "all":
+        raise ValueError("LeapQuant requires --mamba-cache-mode align when prefix caching is enabled")
 
     if cache_config.cache_dtype == "auto":
         kv_cache_dtype = model_config.dtype
@@ -68,12 +72,23 @@ def verify_and_update_config(cls, vllm_config) -> None:
     # get mamba block size
     mamba_shapes = model_cls.get_mamba_state_shape_from_config(vllm_config)
     mamba_dtypes = model_cls.get_mamba_state_dtype_from_config(vllm_config)
-    mamba_sizes = []
-    for shape, dtype in zip(mamba_shapes, mamba_dtypes):
-        mamba_sizes.append(math.prod(shape) * get_dtype_size(dtype))
-    ssm_block_page_size, conv_block_page_size = max(mamba_sizes), min(mamba_sizes)
     if leapquant.enabled:
-        ssm_block_page_size = 32 * SERVING_PACKET_BYTES
+        expected_ssm_shape = (leapquant.value_heads, GDN_HEAD_DIM, GDN_HEAD_DIM)
+        expected_conv_width = (2 * leapquant.key_heads + leapquant.value_heads) * GDN_HEAD_DIM
+        if (
+            len(mamba_shapes) != 2
+            or len(mamba_dtypes) != 2
+            or len(mamba_shapes[0]) != 2
+            or min(mamba_shapes[0]) < 1
+            or expected_conv_width not in mamba_shapes[0]
+            or tuple(mamba_shapes[1]) != expected_ssm_shape
+        ):
+            raise ValueError("LeapQuant requires a GDN convolution cache followed by a [value_heads, 128, 128] state")
+        conv_block_page_size = math.prod(mamba_shapes[0]) * get_dtype_size(mamba_dtypes[0])
+        ssm_block_page_size = leapquant.value_heads * SERVING_PACKET_BYTES
+    else:
+        mamba_sizes = [math.prod(shape) * get_dtype_size(dtype) for shape, dtype in zip(mamba_shapes, mamba_dtypes)]
+        ssm_block_page_size, conv_block_page_size = max(mamba_sizes), min(mamba_sizes)
 
     # Pure linear attention models (e.g. bailing 2.5) have only SSM state,
     # no conv block. Detected by a single 3-D mamba shape (ssm only, no conv).
@@ -97,26 +112,38 @@ def verify_and_update_config(cls, vllm_config) -> None:
         attn_single_token_k_page_size = attn_head_size * attn_num_kv_heads * get_dtype_size(kv_cache_dtype)
         attn_token_page_size = 2 * attn_head_size * attn_num_kv_heads * get_dtype_size(kv_cache_dtype)
 
-    attn_block_size = kernel_block_size * cdiv(ssm_block_page_size, kernel_block_size * attn_single_token_k_page_size)
-    assert attn_single_token_k_page_size * attn_block_size == ssm_block_page_size, (
-        "Cannot align ssm_page_size and attn_page_size."
-    )
     if leapquant.enabled:
+        if attn_single_token_k_page_size < 1:
+            raise ValueError("LeapQuant requires nonempty attention K cache")
+        attn_block_size, remainder = divmod(ssm_block_page_size, attn_single_token_k_page_size)
+        if remainder or attn_block_size % kernel_block_size:
+            raise ValueError(
+                f"LeapQuant cannot align {ssm_block_page_size} SSM bytes per block with "
+                f"{attn_single_token_k_page_size} K-cache bytes per token and {kernel_block_size}-token kernel blocks"
+            )
+        # The worker overlays contiguous GDN state blocks and K blocks on shared storage.
+        # Their block strides must match so each block ID addresses the same bytes.
+        if getattr(cache_config, "user_specified_block_size", False) and cache_config.block_size != attn_block_size:
+            raise ValueError(f"LeapQuant requires --block-size {attn_block_size} for this cache layout")
+        cache_config.block_size = attn_block_size
         logger.warning(
-            "LeapQuant: padded SSM bytes=%d; minimum attention block=%d",
+            "LeapQuant: padded SSM bytes=%d; aligned attention block=%d",
             ssm_block_page_size,
             attn_block_size,
         )
-
-    # override attention block size if either (a) the
-    # user has not set it or (b) the user has set it
-    # too small.
-    if cache_config.block_size is None or cache_config.block_size < attn_block_size:
-        cache_config.block_size = attn_block_size
-        logger.info(
-            "Setting attention block size to %d tokens to ensure that attention page size is >= mamba page size.",
-            attn_block_size,
+    else:
+        attn_block_size = kernel_block_size * cdiv(
+            ssm_block_page_size, kernel_block_size * attn_single_token_k_page_size
         )
+        assert attn_single_token_k_page_size * attn_block_size == ssm_block_page_size, (
+            "Cannot align ssm_page_size and attn_page_size."
+        )
+        if cache_config.block_size is None or cache_config.block_size < attn_block_size:
+            cache_config.block_size = attn_block_size
+            logger.info(
+                "Setting attention block size to %d tokens to ensure that attention page size is >= mamba page size.",
+                attn_block_size,
+            )
 
     # compute new attention page size
     attn_page_size = cache_config.block_size * attn_token_page_size
@@ -152,10 +179,18 @@ def verify_and_update_config(cls, vllm_config) -> None:
             assert cache_config.mamba_cache_mode == "align", (
                 "mamba_cache_mode only support 'align' when kv_transfer enabled now!"
             )
-    if cache_config.enable_prefix_caching and cache_config.mamba_cache_mode == "align":
-        cache_config.mamba_block_size = cache_config.block_size
-    else:
-        cache_config.mamba_block_size = model_config.max_model_len
+    mamba_block_size = (
+        cache_config.block_size
+        if cache_config.enable_prefix_caching and cache_config.mamba_cache_mode == "align"
+        else model_config.max_model_len
+    )
+    if (
+        leapquant.enabled
+        and getattr(cache_config, "user_specified_mamba_block_size", False)
+        and cache_config.mamba_block_size != mamba_block_size
+    ):
+        raise ValueError(f"LeapQuant requires --mamba-block-size {mamba_block_size} for this cache layout")
+    cache_config.mamba_block_size = mamba_block_size
 
 
 vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config = verify_and_update_config

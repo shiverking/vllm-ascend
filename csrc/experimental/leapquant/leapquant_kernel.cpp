@@ -11,6 +11,7 @@ constexpr uint32_t D = 128;
 constexpr uint32_t N = D * D;
 constexpr uint32_t W = 16;
 constexpr uint32_t RANK = 4;
+constexpr uint32_t GM_COPY_BYTES = 32;
 constexpr uint32_t POWER_ITERS = 8;
 constexpr uint32_t PACKET = 27744;
 constexpr uint32_t SCALE = 16384;
@@ -62,6 +63,22 @@ __aicore__ inline void StoreDone() {
   WaitFlag<HardEvent::MTE3_V>(0);
   SetFlag<HardEvent::MTE3_S>(0);
   WaitFlag<HardEvent::MTE3_S>(0);
+}
+
+template <typename T>
+__aicore__ inline void ReadGateBlock(LocalTensor<T> destination, GlobalTensor<T> source,
+                                     uint32_t job, uint32_t total) {
+  constexpr uint32_t lanes = GM_COPY_BYTES / sizeof(T);
+  uint32_t first = job / lanes * lanes;
+  uint32_t remaining = total - first;
+  if (remaining >= lanes) {
+    DataCopy(destination, source[first], lanes);
+    return;
+  }
+  // Read exactly the final elements when batch * heads is not GM-copy aligned.
+  DataCopyExtParams copy{1, remaining * static_cast<uint32_t>(sizeof(T)), 0, 0, 0};
+  DataCopyPadExtParams<T> padding{true, 0, static_cast<uint8_t>(lanes - remaining), static_cast<T>(0)};
+  DataCopyPad(destination, source[first], copy, padding);
 }
 
 static_assert(PACKET + 2 * N * sizeof(float) + VEC_BYTES <= 192 * 1024,
@@ -215,7 +232,8 @@ class LeapQuant {
     auto qv = vec_[0 * D], kv = vec_[1 * D], vv = vec_[2 * D];
     auto pred = vec_[6 * D], out = vec_[7 * D];
     auto baseQ = vec_[5 * D];
-    for (uint32_t job = GetBlockIdx(); job < batch_ * heads_; job += GetBlockNum()) {
+    uint32_t jobs = batch_ * heads_;
+    for (uint32_t job = GetBlockIdx(); job < jobs; job += GetBlockNum()) {
       uint32_t b = job / heads_, h = job % heads_;
       int32_t slot = indexGm_.GetValue(b);
       if (slot < 0 || static_cast<uint32_t>(slot) >= blocks_) {
@@ -238,9 +256,8 @@ class LeapQuant {
       DataCopy(io, qGm[qOff], D);
       DataCopy(ioK, kGm[qOff], D);
       DataCopy(ioV, vGm[static_cast<uint64_t>(job) * D], D);
-      // Aligned gate blocks are safe because each request has 32 heads.
-      DataCopy(gateBlock, gGm[job / 8 * 8], 8);
-      DataCopy(ioBeta, bGm[job / 16 * 16], 16);
+      ReadGateBlock(gateBlock, gGm, job, jobs);
+      ReadGateBlock(ioBeta, bGm, job, jobs);
       LoadSync();
       if (tag_.GetValue(0) != MAGIC || counter_.GetValue(0) < 0 || counter_.GetValue(0) >= W) {
         // An invalid/foreign packet is visible as a nonfinite result.
@@ -330,11 +347,13 @@ class LeapQuant {
       VSync();
       Cast(io, out, RoundMode::CAST_RINT, D);
       VSync();
-      StoreSync();
-      DataCopy(outGm[static_cast<uint64_t>(job) * D], io, D);
-      StoreDone();
-
-      if (count + 1 == W) {
+      const bool fold = count + 1 == W;
+      // Steps inside a window issue the output and record updates together.
+      // A fold stores the output before reconstruction.
+      if (fold) {
+        StoreSync();
+        DataCopy(outGm[static_cast<uint64_t>(job) * D], io, D);
+        StoreDone();
         // Fold the FP16 buffer, while this token's output used FP32 delta.
         Cast(valRecords[count * D], values_[count * D], RoundMode::CAST_NONE, D);
         VSync();
@@ -346,9 +365,10 @@ class LeapQuant {
         counter_.SetValue(0, count + 1);
       }
       StoreSync();
-      if (count + 1 == W) {
+      if (fold) {
         DataCopy(packetGm_[offset], packet_, PACKET);
       } else {
+        DataCopy(outGm[static_cast<uint64_t>(job) * D], io, D);
         // The low-bit checkpoint is immutable inside the window.
         // Write the new raw key/update and FP32 log-time metadata only.
         DataCopy(packetGm_[offset + KEYS + count * D * sizeof(half)], packet_[KEYS + count * D * sizeof(half)],
@@ -734,9 +754,12 @@ class LeapQuant {
 
 extern "C" uint32_t leapquant_packet_bytes() { return PACKET; }
 extern "C" uint32_t leapquant_format_tag() { return MAGIC; }
+extern "C" uint32_t leapquant_supports_head_layout(uint32_t keyHeads, uint32_t valueHeads) {
+  return keyHeads > 0 && valueHeads > 0 && valueHeads % keyHeads == 0;
+}
 
-// Serving pools require one MiB of SSM storage to match the K plane's
-// block stride. Content stays LQ04; each head has unused trailing padding.
+// Serving pools use a padded per-head stride for the SSM page. Content
+// stays LQ04 and the trailing per-head bytes are unused.
 extern "C" __global__ __aicore__ void leapquant_padded_encode(GM_ADDR state, GM_ADDR packet, GM_ADDR indices,
                                                               uint32_t batch, uint32_t heads, uint32_t blocks,
                                                               uint32_t stride) {

@@ -31,8 +31,9 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.ops.data_movement_config import DataMovementConfig
 from vllm_ascend.ops.gdn_attn_builder import AscendGDNAttentionBackend
-from vllm_ascend.ops.leapquant_config import LeapQuantConfig
+from vllm_ascend.ops.leapquant_config import GDN_HEAD_DIM, LeapQuantConfig
 from vllm_ascend.ops.leapquant_native import SERVING_PACKET_BYTES, NativeLeapQuant
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
@@ -40,23 +41,42 @@ from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.mamba.causal_conv1d import extract_last_width
 
 # Larger fused encode batches did not improve the 910B3 microbenchmark.
-MAX_FUSED_PREFILL_STATES = 4
+MAX_FUSED_PREFILL_STATES_TP1 = 4
+MAX_FUSED_PREFILL_STATES_TP4 = 3
 
 
 class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     def get_kv_cache_spec(self, vllm_config):
         options = LeapQuantConfig.from_vllm_config(vllm_config)
         if options.enabled and getattr(self, "leapquant", None) is None:
-            backend = NativeLeapQuant(options.library, cores=options.cores)
-            from vllm_ascend.ops.data_movement_config import DataMovementConfig
-
-            self.movement_config = DataMovementConfig.from_config(vllm_config)
+            if (self.num_k_heads, self.num_v_heads, self.head_k_dim, self.head_v_dim) != (
+                options.key_heads * self.tp_size,
+                options.value_heads * self.tp_size,
+                GDN_HEAD_DIM,
+                GDN_HEAD_DIM,
+            ):
+                raise ValueError(f"LeapQuant GDN head layout does not match the cache configuration for {self.prefix!r}")
+            backend = NativeLeapQuant(
+                options.library, cores=options.cores, key_heads=options.key_heads, value_heads=options.value_heads
+            )
+            movement_config = DataMovementConfig.from_config(vllm_config)
+            if vllm_config.parallel_config.tensor_parallel_size == 4:
+                # The fused conversion wins when all rank-local heads fit in one AIV wave.
+                self.max_fused_prefill_states = min(MAX_FUSED_PREFILL_STATES_TP4, options.cores // options.value_heads)
+            else:
+                self.max_fused_prefill_states = (
+                    MAX_FUSED_PREFILL_STATES_TP1 if movement_config.prefill_state_layout else 0
+                )
             self.leapquant = backend
             logger.info(
-                "LeapQuant GDN cache: layer=%s packet_bytes/head=%d cores=%d",
+                "LeapQuant GDN cache: layer=%s key_heads=%d value_heads=%d packet_bytes/head=%d cores=%d "
+                "max_fused_prefill_states=%d",
                 self.prefix,
+                options.key_heads,
+                options.value_heads,
                 SERVING_PACKET_BYTES,
                 options.cores,
+                self.max_fused_prefill_states,
             )
         return MambaBase.get_kv_cache_spec(self, vllm_config)
 
@@ -98,7 +118,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
 
         if getattr(self, "leapquant", None) is not None:
-            return shapes[0], (32, SERVING_PACKET_BYTES)
+            return shapes[0], (self.leapquant.value_heads, SERVING_PACKET_BYTES)
         return shapes
 
     def _warmup_prefill_kernels(self, qkv_or_qkvz: torch.Tensor, v_dim: int) -> None:
@@ -442,17 +462,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 g_non_spec = g_non_spec[:, num_decode_tokens:]
                 beta_non_spec = beta_non_spec[:, num_decode_tokens:]
 
-            if getattr(self, "leapquant", None) is not None:
-                if (
-                    self.movement_config.prefill_state_layout
-                    and prefill_state_indices.numel() <= MAX_FUSED_PREFILL_STATES
-                ):
-                    initial_state = self.leapquant.export_state(
+            leapquant = getattr(self, "leapquant", None)
+            fuse_prefill_layout = (
+                leapquant is not None and prefill_state_indices.numel() <= self.max_fused_prefill_states
+            )
+            if leapquant is not None:
+                if fuse_prefill_layout:
+                    initial_state = leapquant.export_state(
                         ssm_state, prefill_state_indices, prefill_has_initial_state, prefill_layout=True
                     )
                 else:
                     initial_state = (
-                        self.leapquant.export_state(ssm_state, prefill_state_indices, prefill_has_initial_state)
+                        leapquant.export_state(ssm_state, prefill_state_indices, prefill_has_initial_state)
                         .transpose(-1, -2)
                         .contiguous()
                     )
@@ -472,16 +493,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 head_first=False,
                 use_qk_l2norm_in_kernel=True,
             )
-            if getattr(self, "leapquant", None) is not None:
-                if (
-                    self.movement_config.prefill_state_layout
-                    and prefill_state_indices.numel() <= MAX_FUSED_PREFILL_STATES
-                ):
-                    self.leapquant.encode_state(
+            if leapquant is not None:
+                if fuse_prefill_layout:
+                    leapquant.encode_state(
                         last_recurrent_state.float().contiguous(), ssm_state, prefill_state_indices, prefill_layout=True
                     )
                 else:
-                    self.leapquant.encode_state(
+                    leapquant.encode_state(
                         last_recurrent_state.transpose(-1, -2).contiguous().float(), ssm_state, prefill_state_indices
                     )
             else:
