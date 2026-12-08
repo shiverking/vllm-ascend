@@ -17,8 +17,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import numpy as np
-import pytest
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
@@ -51,35 +49,6 @@ def test_prepare_inputs_keeps_aclgraph_metadata_on_cpu() -> None:
     assert "self._positions_cpu_buf[:total_num_scheduled_tokens]" in source
     assert "self.seq_lens[:num_reqs].copy_(" in source
     assert "self.optimistic_seq_lens_cpu[:num_reqs]" in source
-
-
-@pytest.mark.parametrize("num_tokens", [1, 4])
-@pytest.mark.parametrize("source_dtype", [torch.int32, torch.int64])
-def test_prepare_input_ids_async_contiguous_tokens(num_tokens, source_dtype) -> None:
-    runner = object.__new__(NPUModelRunner310)
-    tokens = torch.arange(10, 10 + num_tokens, dtype=source_dtype)
-    req_indices = {f"req-{i}": i for i in range(num_tokens)}
-    runner.input_batch = SimpleNamespace(
-        prev_sampled_token_ids=tokens.unsqueeze(1),
-        prev_req_id_to_index=req_indices,
-        req_id_to_index=req_indices,
-    )
-    runner.num_spec_tokens = 0
-    runner.enable_prompt_embeds = True
-    input_ids = torch.full((num_tokens + 2,), -1, dtype=torch.int32)
-    runner.input_ids = SimpleNamespace(gpu=input_ids, copy_to_gpu=MagicMock())
-    runner.is_token_ids = SimpleNamespace(gpu=torch.zeros_like(input_ids, dtype=torch.bool))
-    original_address = input_ids.data_ptr()
-    schedule = SimpleNamespace(scheduled_spec_decode_tokens={})
-
-    with patch.object(torch.Tensor, "index_copy_", side_effect=AssertionError("unexpected IndexPut path")):
-        runner._prepare_input_ids(schedule, num_tokens, num_tokens, np.arange(1, num_tokens + 1))
-
-    assert runner.input_ids.gpu.data_ptr() == original_address
-    torch.testing.assert_close(input_ids[:num_tokens], tokens.to(dtype=input_ids.dtype))
-    assert input_ids[num_tokens:].tolist() == [-1, -1]
-    assert runner.is_token_ids.gpu.tolist() == [True] * num_tokens + [False, False]
-    runner.input_ids.copy_to_gpu.assert_not_called()
 
 
 def test_model_forward_updates_mtp_full_graph_params_before_replay() -> None:

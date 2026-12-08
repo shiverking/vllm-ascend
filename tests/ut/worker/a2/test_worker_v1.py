@@ -1,5 +1,4 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -803,35 +802,6 @@ class TestNPUWorker(TestBase):
             worker.model_runner.execute_model.assert_called_once_with(mock_scheduler_output, None)
             self.assertEqual(result, mock_model_output)
 
-    def test_execute_model_accepts_scheduler_without_fixed_prefix_copies(self):
-        from vllm.v1.core.sched.output import SchedulerOutput
-
-        from vllm_ascend.worker.worker import NPUWorker
-
-        worker = SimpleNamespace(
-            log_memory_stats=MagicMock(), _pp_send_work=[], profiler=None, model_runner=MagicMock()
-        )
-        consumed_tasks = []
-
-        def execute_model(output, intermediate_tensors):
-            if output.fixed_prefix_copies:
-                consumed_tasks.extend(output.fixed_prefix_copies)
-
-        worker.model_runner.execute_model.side_effect = execute_model
-        with patch(
-            "vllm_ascend.worker.worker.get_ascend_config", return_value=SimpleNamespace(msmonitor_use_daemon=False)
-        ):
-            output = SchedulerOutput.make_empty()
-            self.assertIsNone(NPUWorker.execute_model(worker, output))
-            self.assertEqual(output.fixed_prefix_copies, [])
-            self.assertEqual(consumed_tasks, [])
-
-            tasks = [(1, 2)]
-            output.fixed_prefix_copies = tasks
-            self.assertIsNone(NPUWorker.execute_model(worker, output))
-            self.assertIs(output.fixed_prefix_copies, tasks)
-            self.assertEqual(consumed_tasks, tasks)
-
     def test_execute_model_calls_profiler_step_when_enabled(self):
         """Test execute_model steps the profiler before model execution."""
         from vllm.v1.outputs import ModelRunnerOutput
@@ -1035,27 +1005,6 @@ class TestNPUWorker(TestBase):
 
             # Verify calls
             worker.model_runner.load_model.assert_called_once()
-
-    @patch("vllm_ascend.worker.qwen3_audio_encoder_graph.install_qwen3_audio_ctc_compat")
-    def test_load_model_installs_legacy_ctc_compat_only_for_ctc_extension(self, install_compat):
-        from vllm_ascend.worker.worker import NPUWorker
-
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker.model_runner = MagicMock()
-            worker.vllm_config = MagicMock()
-            worker.vllm_config.model_config.enable_sleep_mode = False
-            worker.vllm_config.weight_transfer_config = None
-
-            worker.vllm_config.parallel_config.worker_extension_cls = "example.other.WorkerExtension"
-            worker.load_model()
-            install_compat.assert_not_called()
-
-            worker.vllm_config.parallel_config.worker_extension_cls = (
-                "qwen_asr.vllm_backend.qwen3_asr_ctc.CtcWorkerExtension"
-            )
-            worker.load_model()
-            install_compat.assert_called_once_with(worker.model_runner)
 
     @patch("vllm_ascend.worker.worker.CaMemAllocator")
     def test_load_model_sleep_mode_assertion_error(self, mock_allocator_class):

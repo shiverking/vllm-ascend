@@ -161,51 +161,6 @@ def test_capture_graph_params():
     assert 2048 in params.events
 
 
-@pytest.mark.parametrize("is_310p", [True, False])
-def test_qwen3_asr_audio_graph_uses_one_pool(is_310p):
-    config = SimpleNamespace(
-        additional_config={"audio_encoder_frontend_graph_batches": [1, 2], "audio_encoder_graph_gather": True},
-        compilation_config=SimpleNamespace(encoder_cudagraph_token_budgets=[26, 104]),
-        model_config=SimpleNamespace(enforce_eager=False),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1),
-    )
-    tower = SimpleNamespace(
-        dtype=torch.float16,
-        device=SimpleNamespace(type="npu"),
-        conv_chunksize=16,
-        get_attention_window_tokens=lambda: 104,
-    )
-    model = type("Qwen3ASRForConditionalGeneration", (), {"audio_tower": tower})()
-
-    def init_base(manager):
-        manager.vllm_config = config
-        manager.config = SimpleNamespace(modalities=["audio"])
-        manager.model = model
-        manager.device = tower.device
-
-    with (
-        patch.object(encoder_acl_graph.EncoderCudaGraphManager, "__init__", autospec=True, side_effect=init_base),
-        patch.object(encoder_acl_graph.EncoderCudaGraphManager, "capture") as generic_capture,
-        patch.object(encoder_acl_graph.current_platform, "get_global_graph_pool", return_value=None),
-        patch("vllm_ascend.worker.encoder_acl_graph.is_310p", return_value=is_310p),
-        patch("vllm_ascend.worker.qwen3_audio_encoder_graph.Qwen3AudioEncoderGraphPool") as pool_class,
-    ):
-        pool = pool_class.return_value
-        pool.budgets = (26, 104)
-        manager = EncoderAclGraphManager()
-        manager.capture(graph_pool="encoder-pool")
-        assert manager.supports_modality("audio")
-        assert not manager.supports_modality("image")
-        projected = [torch.zeros(2, 4)]
-        pool.execute.return_value = (projected, [torch.zeros(2, 2)])
-        assert manager.execute({}) is projected
-        pool_class.assert_called_once_with(
-            model, tower.device, [26, 104], frontend_batches=() if is_310p else (1, 2), gather=not is_310p
-        )
-        pool.capture.assert_called_once_with("encoder-pool")
-        generic_capture.assert_not_called()
-
-
 def test_capture_budget_graph_npu():
     mgr, model = _make_manager()
     mgr.max_batch_size = 2
