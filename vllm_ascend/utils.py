@@ -1383,6 +1383,11 @@ def refresh_block_size(vllm_config):
     if not scheduler_config or not model_config:
         return
 
+    # Ascend attention and ASR share 128-token KV pages, including when both
+    # prefix caching and chunked prefill are disabled for streaming.
+    if model_config.hf_config.model_type == "qwen3_asr" and not cache_config.user_specified_block_size:
+        cache_config.block_size = 128
+
     if model_config.hf_config.model_type == "deepseek_v4":
         if cache_config.block_size is None:
             cache_config.block_size = 32
