@@ -4,7 +4,7 @@
             "list":"epsilon"
         },
         "attr_epsilon":{
-            "defaultValue":"9.99999997e-07",
+            "defaultValue":"1e-06",
             "paramType":"optional",
             "type":"float",
             "value":"all"

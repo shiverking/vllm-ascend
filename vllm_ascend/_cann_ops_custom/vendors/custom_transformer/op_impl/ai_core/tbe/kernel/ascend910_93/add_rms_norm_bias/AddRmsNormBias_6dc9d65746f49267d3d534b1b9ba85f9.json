@@ -19,7 +19,7 @@
   null,
   null
  ],
- "sha256": "2ba37559f8ff9982956d4e36e3e371529fd97f21e9f844f185e96ba06b16b98e",
+ "sha256": "00976f18e261b499ba12b0a74e82974db43d292261356da049b7df6dbcb25867",
  "workspace": {
   "num": 1,
   "size": [
@@ -76,9 +76,6 @@
  "optionalInputMode": "gen_placeholder",
  "optionalOutputMode": "gen_placeholder",
  "supportSuperKernel": 1,
- "platformInfo": {
-  "deterministicLevel": 0
- },
  "compileInfo": {},
  "supportInfo": {
   "implMode": "high_performance",
