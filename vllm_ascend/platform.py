@@ -248,6 +248,20 @@ class NPUPlatform(Platform):
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
 
+        # The MTP5 weights run inside the ASR step. Reuse vLLM's synchronous
+        # list-of-drafts transport without loading a second vLLM model.
+        if os.getenv("VLLM_ASCEND_ASR_MTP_PATH") and vllm_config.speculative_config is None:
+            from vllm.config.speculative import SpeculativeConfig
+
+            if vllm_config.scheduler_config.async_scheduling:
+                raise ValueError("Qwen3-ASR MTP5 requires async_scheduling=False")
+            vllm_config.speculative_config = SpeculativeConfig(
+                method="ngram",
+                num_speculative_tokens=5,
+                target_model_config=vllm_config.model_config,
+                target_parallel_config=vllm_config.parallel_config,
+            )
+
         # Set sp_min_token_num=1 when enable_sp and not set.
         pass_config = vllm_config.compilation_config.pass_config
         if pass_config.enable_sp and pass_config.sp_min_token_num is None:

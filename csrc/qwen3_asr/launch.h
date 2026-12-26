@@ -5,7 +5,7 @@
 // Copied into the torch_npu task queue. All storage is on the current NPU
 // stream, including the per-layer K/V pointer table and the previous sample.
 struct Qwen3ASRLaunch {
-    void *weights[8];
+    void *weights[12];
     void *workspace;
     void *mel;
     void *audio;

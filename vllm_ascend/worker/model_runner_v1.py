@@ -1681,6 +1681,10 @@ class NPUModelRunner(GPUModelRunner):
             # Speculative decoding is not enabled.
             draft_token_ids = None
         elif isinstance(self.drafter, AscendNgramProposer):
+            if self.asr_megakernel is not None and self.asr_megakernel.mtp is not None:
+                # The normal path can verify pending drafts, but has no fused
+                # hidden-state history for generating a new MTP proposal.
+                return [[] for _ in self.input_batch.req_ids]
             if vllm_version_is("0.23.0"):
                 draft_token_ids = self.drafter.propose(valid_sampled_token_ids)
             else:

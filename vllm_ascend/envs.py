@@ -31,6 +31,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Qwen3-ASR 1.7B BF16 greedy fast path on compatible NPUs. Non-sensitive.
     # 1 (default) enables the MegaKernel, 0 uses the standard runner.
     "VLLM_ASCEND_ENABLE_ASR_MEGAKERNEL": lambda: bool(int(os.getenv("VLLM_ASCEND_ENABLE_ASR_MEGAKERNEL", "1"))),
+    # Opt in with synchronous ngram scheduling (1..5 speculative slots).
+    "VLLM_ASCEND_ASR_MTP_PATH": lambda: os.getenv("VLLM_ASCEND_ASR_MTP_PATH"),
+    "VLLM_ASCEND_ASR_MTP_VOCAB": lambda: os.getenv("VLLM_ASCEND_ASR_MTP_VOCAB", "full"),
+    "VLLM_ASCEND_ASR_MTP_WINDOW": lambda: int(os.getenv("VLLM_ASCEND_ASR_MTP_WINDOW", "256")),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

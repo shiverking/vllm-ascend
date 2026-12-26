@@ -11,7 +11,7 @@ void asr_step(at::TensorList weights, const at::Tensor &workspace, const std::op
               const at::Tensor &layers, const at::Tensor &out, int64_t fresh, int64_t batch,
               int64_t pageSize, int64_t stride)
 {
-    TORCH_CHECK(weights.size() == 8 && batch > 0 && batch <= 80 && fresh >= 0 && fresh <= batch);
+    TORCH_CHECK((weights.size() == 8 || weights.size() == 12) && batch > 0 && batch <= 80 && fresh >= 0 && fresh <= batch);
     TORCH_CHECK(pageSize > 0 && pageSize % 16 == 0 && stride > 0 && meta.numel() >= (fresh ? 800 : 640) + batch * stride);
     TORCH_CHECK(mel.has_value() == audio.has_value());
     TORCH_CHECK(layers.numel() == 56 && out.numel() >= ((batch + 7) & ~7));
@@ -21,6 +21,16 @@ void asr_step(at::TensorList weights, const at::Tensor &workspace, const std::op
     TORCH_CHECK(meta.device() == device && layers.device() == device && out.device() == device);
     TORCH_CHECK(!mel || (mel->device() == device && audio->device() == device));
     TORCH_CHECK(!prev || (prev->device() == device && prev->is_contiguous()));
+    if (weights.size() == 12) {
+        TORCH_CHECK(!prev && out.numel() >= 960 &&
+                    meta.numel() >= (fresh ? 800 : 640) + 1776 + batch * (256 + stride));
+        TORCH_CHECK(weights[8].numel() == 5 * 56 * 1024 * 1024 && weights[9].numel() == 5 * 10496);
+        TORCH_CHECK(weights[11].numel() > 0 && weights[11].numel() <= 151936 &&
+                    weights[11].numel() % 128 == 0 && weights[10].numel() == weights[11].numel() * 2048);
+        for (int j = 8; j < 12; ++j)
+            TORCH_CHECK(weights[j].is_contiguous() &&
+                        weights[j].scalar_type() == (j == 11 ? at::kInt : at::kBFloat16));
+    }
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
     Qwen3ASRLaunch args{};
     for (size_t i = 0; i < weights.size(); ++i) {

@@ -111,8 +111,31 @@ __aicore__ inline void rotate(LocalTensor<BF> qk, LocalTensor<BF> params, LocalT
     barrier();
 }
 
+// Verification flattens several positions of one request onto distinct
+// workers. Rotate once and publish every K/V before any worker reads the
+// new suffix. Q can replace its own input since the projection is complete.
+__aicore__ inline void publish(Ptr qkv, const PagedKV &kv, Ptr norms, Ptr rope, int pos, int h) {
+    auto qk = ub<BF>(0), params = ub<BF>(1024), temp = ub<BF>(2048);
+    auto q = gm(qkv + 2 * h * D);
+    // K and V of one head are 8 * D elements apart in the QKV projection.
+    DataCopy(qk[2 * D], gm(qkv + (16 + h) * D), DataCopyParams(2, 8, 56, 0));
+    SetFlag<HardEvent::MTE2_MTE3>(0);
+    DataCopy(qk, q, 2 * D);
+    DataCopy(params, gm(norms), 256);
+    DataCopy(params[256], gm(rope), 256);
+    WaitFlag<HardEvent::MTE2_MTE3>(0);
+    DataCopy(gm(kv.row(kv.values, h, pos)), qk[3 * D], D);
+    signal<HardEvent::MTE2_V>();
+    rotate(qk, params, temp, ub<float>(4096));
+    signal<HardEvent::V_MTE3>();
+    DataCopy(gm(kv.row(kv.keys, h, pos)), qk[2 * D], D);
+    DataCopy(q, qk, 2 * D);
+    PipeBarrier<PIPE_ALL>();
+}
+
 // Reuse one BF16 tile and one expanded FP32 tile across both queries.
 // Prefetch the first V tile during the last QK tile and both softmaxes.
+template <bool Published = false>
 __aicore__ inline void pair(Ptr qkv, const PagedKV &kv, Ptr out, Ptr norms, Ptr rope, int pos, int h) {
     auto k = gm(qkv + (16 + h) * D), v = gm(qkv + (24 + h) * D);
     auto raw = ub<BF>(0);
@@ -122,34 +145,40 @@ __aicore__ inline void pair(Ptr qkv, const PagedKV &kv, Ptr out, Ptr norms, Ptr 
     auto query = ub<float>(186368), accum = ub<float>(187392);
     auto temp = tmp.ReinterpretCast<BF>();
     const int n = pos + 1, n64 = (n + 63) / 64;
+    // A published row reads the inclusive prefix, never any later draft.
+    const int cached = Published ? n : pos;
     DataCopy(qk, gm(qkv + 2 * h * D), 2 * D);
-    DataCopy(qk[2 * D], k, D);
-    DataCopy(params, gm(norms), 256);
-    DataCopy(params[256], gm(rope), 256);
+    if constexpr (!Published) {
+        DataCopy(qk[2 * D], k, D);
+        DataCopy(params, gm(norms), 256);
+        DataCopy(params[256], gm(rope), 256);
+    }
     SetFlag<HardEvent::MTE2_V>(0);
-    kv.fetch(raw, kv.keys, h, 0, pos);
+    kv.fetch(raw, kv.keys, h, 0, cached);
     SetFlag<HardEvent::MTE2_V>(1);
     Duplicate(score[(n64 - 1) * 64], -1.e20f, 64);
     Duplicate(score[CACHE + (n64 - 1) * 64], -1.e20f, 64);
     WaitFlag<HardEvent::MTE2_V>(0);
-    rotate(qk, params, temp, mat);
-    signal<HardEvent::V_MTE3>();
-    DataCopy(gm(kv.row(kv.keys, h, pos)), qk[2 * D], D);
+    if constexpr (!Published) {
+        rotate(qk, params, temp, mat);
+        signal<HardEvent::V_MTE3>();
+        DataCopy(gm(kv.row(kv.keys, h, pos)), qk[2 * D], D);
+    }
     Cast(query, qk, RoundMode::CAST_NONE, 2 * D);
     barrier();
     for (int i = 0; i < n; i += TILE) {
         const int rows = n - i > TILE ? TILE : n - i;
         WaitFlag<HardEvent::MTE2_V>(1);
-        if (i + TILE >= n) {
+        if (!Published && i + TILE >= n) {
             DataCopy(raw[(rows - 1) * D], qk[2 * D], D);
             barrier();
         }
         Cast(mat, raw, RoundMode::CAST_NONE, rows * D);
         signal<HardEvent::V_MTE2>();
         if (i + TILE < n)
-            kv.fetch(raw, kv.keys, h, i + TILE, pos);
+            kv.fetch(raw, kv.keys, h, i + TILE, cached);
         else
-            kv.fetch(raw, kv.values, h, 0, pos, &v);
+            kv.fetch(raw, kv.values, h, 0, cached, Published ? nullptr : &v);
         SetFlag<HardEvent::MTE2_V>(1);
         barrier();
 #pragma unroll
@@ -171,9 +200,9 @@ __aicore__ inline void pair(Ptr qkv, const PagedKV &kv, Ptr out, Ptr norms, Ptr 
         Cast(mat, raw, RoundMode::CAST_NONE, rows * D);
         if (i + TILE < n) {
             signal<HardEvent::V_MTE2>();
-            kv.fetch(raw, kv.values, h, i + TILE, pos, &v);
+            kv.fetch(raw, kv.values, h, i + TILE, cached, Published ? nullptr : &v);
             SetFlag<HardEvent::MTE2_V>(1);
-        } else {
+        } else if constexpr (!Published) {
             signal<HardEvent::MTE2_MTE3>();
             DataCopy(gm(kv.row(kv.values, h, pos)), raw[(rows - 1) * D], D);
         }

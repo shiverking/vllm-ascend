@@ -55,15 +55,16 @@ __aicore__ inline void convolutions(Ptr mel, __gm__ int *meta, Ptr aw, BiasPtr b
 }
 
 __aicore__ inline void assemble(Ptr embed, __gm__ int *ids, __gm__ int *meta, Ptr res, Ptr scale,
-                                Ptr x, const int *p, int batch, int core) {
+                                Ptr x, const int *p, int batch, int core, bool padded = false) {
     norm_scale<2048>(scale);
     for (int i = 0; i < batch; ++i) {
         int first = p[i], rows = p[i + 1] - first;
+        int idBase = padded ? i * 256 : first;
         int begin = meta[max_batch + i], count = meta[2 * max_batch + i];
         auto audio = reinterpret_cast<Ptr>(reinterpret_cast<__gm__ int64_t *>(meta + 8 * max_batch)[i]);
         for (int r = core; r < rows; r += 40) {
             Ptr src = (r >= begin && r < begin + count) ? audio + (r - begin) * 2048
-                                                        : embed + ids[first + r] * 2048;
+                                                        : embed + ids[idBase + r] * 2048;
             norm<2048, false, true, true, true>(src, res + (first + r) * 2048, scale,
                                                 x + (first + r) * 2048);
             PipeBarrier<PIPE_ALL>();
