@@ -250,14 +250,23 @@ class NPUPlatform(Platform):
 
         # The MTP5 weights run inside the ASR step. Reuse vLLM's synchronous
         # list-of-drafts transport without loading a second vLLM model.
-        if os.getenv("VLLM_ASCEND_ASR_MTP_PATH") and vllm_config.speculative_config is None:
+        from vllm_ascend import envs as ascend_envs
+
+        if ascend_envs.VLLM_ASCEND_ASR_MTP_PATH and vllm_config.speculative_config is None:
             from vllm.config.speculative import SpeculativeConfig
 
             if vllm_config.scheduler_config.async_scheduling:
                 raise ValueError("Qwen3-ASR MTP5 requires async_scheduling=False")
+            predraft = bool(ascend_envs.VLLM_ASCEND_ASR_PREDRAFT_MODEL_DIR)
+            if predraft:
+                vllm_config.scheduler_config.scheduler_cls = (
+                    "vllm_ascend.core.asr_predraft_scheduler.ASRPredraftScheduler"
+                )
+                vllm_config.scheduler_config.policy = "priority"
             vllm_config.speculative_config = SpeculativeConfig(
                 method="ngram",
-                num_speculative_tokens=5,
+                # Larger width only for the initial, externally seeded prefill.
+                num_speculative_tokens=12 if predraft else 5,
                 target_model_config=vllm_config.model_config,
                 target_parallel_config=vllm_config.parallel_config,
             )

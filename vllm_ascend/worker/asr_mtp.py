@@ -16,14 +16,16 @@ _EOS = (151643, 151645)
 
 
 class ASRMTP:
+    max_rows = _ROWS
     output_size = _ROWS + 5 * _STRIDE
 
     def __init__(self, runner, weights, pack):
         cfg = runner.vllm_config
-        self.depth = cfg.speculative_config.num_speculative_tokens
+        self.width = cfg.speculative_config.num_speculative_tokens
+        self.depth = min(5, self.width)
         self.window = envs.VLLM_ASCEND_ASR_MTP_WINDOW
-        if not 1 <= self.depth <= 5 or not 1 <= self.window <= _LIMIT:
-            raise ValueError("ASR MTP requires depth 1..5 and draft window 1..256")
+        if not 1 <= self.width <= 12 or not 1 <= self.window <= _LIMIT:
+            raise ValueError("ASR MTP requires verification width 1..12 and draft window 1..256")
         matrices, norms, head, lookup = load_mtp_weights(
             envs.VLLM_ASCEND_ASR_MTP_PATH, runner.model, pack, envs.VLLM_ASCEND_ASR_MTP_VOCAB, cfg.model_config.model
         )
@@ -51,14 +53,14 @@ class ASRMTP:
         return _PREFIX + n * _LIMIT
 
     def prepare(self, spec, batch, prompts, decodes, counts):
-        # Packed rows start with one LM selection per prompt, then one per
-        # position in each verification run. The KV table stays in vLLM order.
+        # Prepend the hidden states for all prefill suffix positions. KV
+        # addressing still uses one physical prompt per fresh request.
         order = [p[0] for p in prompts] + [d[0] for d in decodes]
         coords = spec[8 : 8 + 3 * _ROWS].reshape(3, _ROWS)
         starts = spec[1448:1536]
         pointers = spec[1536:1696].view("int64")
         ids = spec[_PREFIX:].reshape(len(order), _LIMIT)
-        first = 0
+        first = physical = 0
         for row, i in enumerate(order):
             key = batch.req_ids[i]
             pos = int(batch.num_computed_tokens_cpu[i])
@@ -71,15 +73,16 @@ class ASRMTP:
             pointers[row] = self.history[key][0].data_ptr()
             ids[row, :length] = batch.token_ids_cpu[i, :length]
             starts[row] = first
-            if pos:
-                for j in range(pos, length):
-                    coords[:, first] = i, j, ids[row, j]
-                    first += 1
-            else:
-                coords[0, first] = i
+            begin = pos if pos else len(prompts[row][1]) - 1
+            end = physical + (counts[i] if pos else 1)
+            coords[0, physical:end] = i
+            physical = end
+            for j in range(begin, length):
+                coords[1, first] = j
+                coords[2, first] = ids[row, j]
                 first += 1
         starts[len(order)] = first
-        spec[:4] = first, self.depth, self.window, self.vocab
+        spec[:5] = first, self.depth, self.window, self.vocab, first - physical
         return order
 
     def finish(self, runner, scheduled, output, order):
@@ -88,10 +91,11 @@ class ASRMTP:
         # Convert only live rows, leaving gaps between head outputs on device
         # cache line boundaries. Avoid creating hundreds of unused Python ints.
         cpu = output.cpu().numpy()
-        result = cpu[: 6 * len(order)].tolist()
+        used = len(order) + sum(map(len, scheduled.scheduled_spec_decode_tokens.values()))
+        result = cpu[:used].tolist()
         proposals = cpu[_ROWS:].reshape(5, _STRIDE)[: self.depth, : len(order)].tolist()
         batch = runner.input_batch
-        accepted = torch.full((len(order), self.depth + 1), -1, dtype=torch.int32, device="cpu")
+        accepted = torch.full((len(order), self.width + 1), -1, dtype=torch.int32, device="cpu")
         tokens = accepted.numpy()
         next_drafts = [[] for _ in order]
         first = 0
@@ -111,7 +115,9 @@ class ASRMTP:
                     break
             else:
                 pos = int(batch.num_computed_tokens_cpu[i])
-                length = pos + count if pos else scheduled.num_scheduled_tokens[key]
+                # A prefill suffix is speculative too. Only the verified
+                # prefix may become an anchor for the next neural proposal.
+                length = pos + count if pos else scheduled.num_scheduled_tokens[key] - len(guesses) + count - 1
                 self.history[key] = (self.history[key][0], length, self.history[key][2])
                 for d in range(min(self.depth, _LIMIT - length - 1, runner.max_model_len - length - 1)):
                     draft = proposals[d][row]

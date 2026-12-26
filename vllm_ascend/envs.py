@@ -35,6 +35,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_ASR_MTP_PATH": lambda: os.getenv("VLLM_ASCEND_ASR_MTP_PATH"),
     "VLLM_ASCEND_ASR_MTP_VOCAB": lambda: os.getenv("VLLM_ASCEND_ASR_MTP_VOCAB", "full"),
     "VLLM_ASCEND_ASR_MTP_WINDOW": lambda: int(os.getenv("VLLM_ASCEND_ASR_MTP_WINDOW", "256")),
+    # Trusted directory containing the Predraft CPU model and async_worker.py.
+    # Unset by default (disable Predraft). Non-sensitive filesystem path.
+    "VLLM_ASCEND_ASR_PREDRAFT_MODEL_DIR": lambda: os.getenv("VLLM_ASCEND_ASR_PREDRAFT_MODEL_DIR"),
+    # Non-sensitive. hybrid (default) combines loop predictions and rollback.
+    # loop uses only shadow candidates. rollback reuses unstable tokens alone.
+    "VLLM_ASCEND_ASR_PREDRAFT_MODE": lambda: os.getenv("VLLM_ASCEND_ASR_PREDRAFT_MODE", "hybrid"),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

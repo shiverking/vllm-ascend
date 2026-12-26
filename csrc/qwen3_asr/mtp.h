@@ -17,14 +17,17 @@ __aicore__ inline void save_hidden(Ptr x, Ptr compact, __gm__ int64_t *history,
         int first = starts[i], last = starts[i + 1];
         int pos = i < fresh ? 0 : positions[first];
         int count = i < fresh ? p[i + 1] - p[i] : last - first;
-        int src = i < fresh ? p[i] : p[fresh] + first - fresh;
+        int src = i < fresh ? p[i] : p[fresh] + first - starts[fresh];
         Ptr dst = reinterpret_cast<Ptr>(history[i]);
         for (int j = lane; j < count; j += 40) {
             DataCopy(buf, gm(x + (src + j) * 2048), 2048);
             signal<HardEvent::MTE2_MTE3>();
             DataCopy(gm(dst + (pos + j) * 2048), buf, 2048);
-            if (fresh && (i >= fresh || j == count - 1)) {
-                int row = i < fresh ? i : first + j;
+            // The target logits for each draft come from the preceding
+            // hidden state. Include the bonus after the last candidate.
+            int skip = count - (last - first);
+            if (fresh && j >= skip) {
+                int row = first + j - skip;
                 DataCopy(gm(compact + row * 2048), buf, 2048);
             }
             PipeBarrier<PIPE_ALL>();
@@ -102,7 +105,9 @@ __aicore__ inline void propose(Ptr embed, Ptr w, Ptr norms, Ptr head, __gm__ int
         int token = out[row];
         if (token == 151643 || token == 151645) continue;
         active[live] = i;
-        int length = i < fresh ? p[i + 1] - p[i] : positions[row] + 1;
+        // Only matched positions are visible to the MTP history, even if
+        // the prefill wrote some rejected KV rows speculatively.
+        int length = positions[row] + 1;
         lengths[i] = length;
         int available = length - spec[1696 + i];
         offsets[live + 1] = offsets[live] + (available > window ? window : available);
@@ -119,7 +124,7 @@ __aicore__ inline void propose(Ptr embed, Ptr w, Ptr norms, Ptr head, __gm__ int
                 int length = lengths[i], count = offsets[r + 1] - offsets[r];
                 Ptr src = d == 0 ? reinterpret_cast<Ptr>(history[i]) + (length - count) * 2048
                                  : x + prev[r] * 2048;
-                int last = i < fresh ? i : starts[i] + length - 1 - positions[starts[i]];
+                int last = starts[i] + length - 1 - positions[starts[i]];
                 for (int j = lane; j < count; j += 40) {
                     int anchor = length - count + j;
                     int shifted = anchor + d + 1;

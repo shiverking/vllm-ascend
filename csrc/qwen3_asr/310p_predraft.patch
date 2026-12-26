@@ -1,0 +1,115 @@
+--- a/qwen_asr/cli/serve.py
++++ b/qwen_asr/cli/serve.py
+@@ -197,4 +197,11 @@
+
+     async def _on_engine_ready(self, asr):
++        if os.getenv("VLLM_ASCEND_ASR_PREDRAFT_MODEL_DIR") and os.getenv("VLLM_ASCEND_ASR_MTP_PATH"):
++            from vllm_ascend.worker.asr_predraft import Predraft
++
++            self.predraft = Predraft(asr)
++            asr.predraft = self.predraft
++            if self.predraft.pool:
++                await self.predraft.pool.ready()
+         logger.info("[app] engine ready, injected into REST/WS/Transcription")
+         await self._send_ready()
+@@ -283,4 +290,6 @@
+                 task.cancel()
+         await asyncio.gather(*self.tasks, return_exceptions=True)
++        if getattr(self, "predraft", None):
++            await self.predraft.stop()
+         await self.engine_manager.close()
+         logger.info("[app] shutdown complete.")
+--- a/qwen_asr/cli/session.py
++++ b/qwen_asr/cli/session.py
+@@ -26,4 +26,7 @@
+             language=language, context=context, segment_id=segment_id,
+         )
++        owner = getattr(asr, "predraft", None)
++        self.predraft = owner.segment(self.asr_state, connection_id) if owner else None
++        self.asr_state.predraft = self.predraft
+         self.first_audio_time: Optional[float] = None
+         self.commit_time: Optional[float] = None
+@@ -82,4 +85,7 @@
+             except asyncio.CancelledError:
+                 pass
++        for segment in self._segments.values():
++            if segment.predraft:
++                segment.predraft.close()
+         self._segments.clear()
+
+@@ -134,4 +140,6 @@
+         self._total_audio_duration_sec += duration_sec
+
++        if seg.predraft:
++            seg.predraft.feed(audio_array)
+         await seg.audio_queue.put(audio_array)
+
+@@ -156,4 +164,6 @@
+         seg.commit_time = time.perf_counter()
+         seg.is_committed = True
++        if seg.predraft:
++            seg.predraft.seal()
+         await seg.audio_queue.put(None)
+
+@@ -239,4 +249,7 @@
+             logger.exception("[session-%s][seg-%d] Processing error: %s", self.session_id, segment.segment_id, e)
+             await self._on_error("SEGMENT", "INFERENCE_FAILED", segment.segment_id)
++        finally:
++            if segment.predraft:
++                segment.predraft.close()
+
+     async def _send_stream_item(self, segment: SegmentState, item: Any) -> None:
+--- a/qwen_asr/inference/qwen3_asr_async.py
++++ b/qwen_asr/inference/qwen3_asr_async.py
+@@ -430,4 +430,8 @@
+             yield ChunkInferenceEvent(chunk_id=state.chunk_id, timestamp=time.perf_counter())
+
++            predraft = getattr(state, "predraft", None)
++            extra, priority = predraft.formal(
++                "chunk", inp["prompt_token_ids"], len(state.audio_accum), prefix
++            ) if predraft else ({}, 0)
+             stream_sampling_params = SamplingParams(
+                 temperature=0.0,
+@@ -435,8 +439,5 @@
+                 output_kind=RequestOutputKind.DELTA,
+                 skip_clone=True,
+-                extra_args={
+-                    "ascend_external_draft":
+-                        external_draft,
+-                },
++                extra_args={"ascend_external_draft": external_draft, **extra},
+             )
+             # 获取增量delta结果
+@@ -455,5 +456,5 @@
+
+             delta_generator = self._yield_delta_text(
+-                self.model.generate(inp, stream_sampling_params, request_id=request_id),
++                self.model.generate(inp, stream_sampling_params, request_id=request_id, priority=priority),
+                 base_text=state._raw_decoded,
+                 prefix=prefix,
+@@ -611,4 +612,8 @@
+         yield ChunkInferenceEvent(chunk_id=state.chunk_id, timestamp=time.perf_counter())
+
++        predraft = getattr(state, "predraft", None)
++        extra, priority = predraft.formal(
++            "commit", inp["prompt_token_ids"], len(state.audio_accum), prefix
++        ) if predraft else ({}, 0)
+         stream_sampling_params = SamplingParams(
+             temperature=0.0,
+@@ -616,8 +621,5 @@
+             output_kind=RequestOutputKind.DELTA,
+             skip_clone=True,
+-            extra_args={
+-                "ascend_external_draft":
+-                    external_draft,
+-            },
++            extra_args={"ascend_external_draft": external_draft, **extra},
+         )
+         stats_id = GLOBAL_SPEC_DECODE_STATS.begin_chunk(
+@@ -635,5 +637,5 @@
+         accumulated_text = []
+         delta_gen = self._yield_delta_text(
+-            self.model.generate(inp, stream_sampling_params, request_id=f"finish_{id(state)}"),
++            self.model.generate(inp, stream_sampling_params, request_id=f"finish_{id(state)}", priority=priority),
+             base_text=state._raw_decoded, prefix=prefix, accumulated_text=accumulated_text,
+             chunk_id=state.chunk_id, connection_id=connection_id, stats_id=stats_id, segment_id=state.segment_id,

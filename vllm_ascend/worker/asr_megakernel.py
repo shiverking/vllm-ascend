@@ -186,7 +186,7 @@ class ASRMegaKernel:
         if mtp_path and (
             not cfg.speculative_config or cfg.speculative_config.method != "ngram" or runner.use_async_scheduling
         ):
-            raise ValueError("ASR MTP5 needs synchronous scheduling and method=ngram with 1..5 speculative tokens")
+            raise ValueError("ASR MTP5 needs synchronous scheduling and the ngram draft-list protocol")
         text, audio = model.config.text_config, model.config.audio_config
         if (
             cfg.model_config.dtype != torch.bfloat16
@@ -303,15 +303,18 @@ class ASRMegaKernel:
                 return None
             max_len = max(max_len, length)
             if pos == 0:
-                if size != req.num_prompt_tokens or size > MAX_PROMPT or len(req.mm_features) != 1:
+                drafts = scheduled.scheduled_spec_decode_tokens.get(req_id, ()) if mtp else ()
+                if size != req.num_prompt_tokens + len(drafts) or size > MAX_PROMPT or len(req.mm_features) != 1:
+                    return None
+                if drafts and (len(drafts) > mtp.width or min(drafts) < 0 or max(drafts) >= VOCAB):
                     return None
                 ids = req.prompt_token_ids
-                if ids is None or len(ids) != size or min(ids) < 0 or max(ids) >= VOCAB:
+                if ids is None or len(ids) != req.num_prompt_tokens or min(ids) < 0 or max(ids) >= VOCAB:
                     return None
                 feature = req.mm_features[0]
                 key = feature.identifier
                 start, count = feature.mm_position.offset, feature.mm_position.length
-                if feature.modality != "audio" or start < 0 or count <= 0 or start + count > size:
+                if feature.modality != "audio" or start < 0 or count <= 0 or start + count > len(ids):
                     return None
                 cached = runner.encoder_cache.get(key)
                 if cached is not None:
@@ -357,6 +360,9 @@ class ASRMegaKernel:
                 # standard path. Both paths read and update the same KV pages.
                 return None
 
+        if mtp and n + sum(map(len, scheduled.scheduled_spec_decode_tokens.values())) > mtp.max_rows:
+            return None
+
         stride = (max_len + self.page_size - 1) // self.page_size
         pages = table.get_numpy_array()[:n, :stride]
         if pages.shape != (n, stride):
@@ -400,7 +406,7 @@ class ASRMegaKernel:
             ptrs = data[META_ROWS * MAX_BATCH : header].view("int64")
             offset = ids_offset
             for row, (i, ids, start, count, key) in enumerate(prompts):
-                meta[:3, row] = len(ids), start, count
+                meta[:3, row] = counts[i], start, count
                 meta[5, row], ptrs[row] = i, audio_ptrs[key]
                 if not mtp:
                     data[offset : offset + len(ids)] = ids
