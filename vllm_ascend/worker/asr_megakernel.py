@@ -179,6 +179,9 @@ class ASRMegaKernel:
         if type(model).__name__ != "Qwen3ASRForConditionalGeneration" or not envs.VLLM_ASCEND_ENABLE_ASR_MEGAKERNEL:
             return None
         cfg = runner.vllm_config
+        # The optional MTP proposer needs hidden states from the standard runner.
+        if "asr_mtp" in (cfg.additional_config or {}):
+            return None
         dtype = cfg.model_config.dtype
         if dtype not in (torch.float16, torch.bfloat16):
             return None

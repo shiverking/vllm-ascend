@@ -17,9 +17,8 @@
 
 """Ascend implementation of upstream :class:`MMEncoderAttention`.
 
-Eager and ACL-graph capture both use Fused Infer Attention (``npu_fused_infer_attention_score``)
-with ``graph_task_group_begin/end`` so replay-time host metadata can be rebound from the update stream,
-matching the LLM full-graph pattern in :mod:`vllm_ascend.attention.attention_v1`.
+Qwen3-ASR body graphs use device-masked Prompt Flash Attention. Eager execution
+and other encoder graphs retain Fused Infer Attention.
 """
 
 from __future__ import annotations
@@ -32,8 +31,10 @@ from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderA
 
 from vllm_ascend.utils import weak_ref_tensors
 from vllm_ascend.worker.encoder_acl_graph import (
+    get_audio_attention_mask,
     get_encoder_forward_context,
     get_encoder_graph_params,
+    masked_audio_attention,
     maybe_compute_actual_seq_lengths,
     update_encoder_graph_workspace,
 )
@@ -220,6 +221,25 @@ class AscendMMEncoderAttention(MMEncoderAttention):
             is_reshaped=is_reshaped,
         )
 
+    def _forward_masked_audio_graph(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attention_mask: torch.Tensor,
+        *,
+        is_reshaped: bool,
+        bsz: int,
+        q_len: int,
+    ) -> torch.Tensor:
+        """Use a device mask so audio graph replay has no host FIA task updates."""
+        if bsz != 1 or key.shape[0] != query.shape[0]:
+            raise ValueError("Masked audio encoder graph requires self-attention with batch size 1")
+        q, k, v, origin_head_dim = self._maybe_pad_qkv(query, key, value)
+        output = masked_audio_attention(q, k, v, attention_mask, self.scale)
+        output = self._maybe_unpad_output(output, origin_head_dim)
+        return self._restore_batch_layout(output, bsz=bsz, q_len=q_len, is_reshaped=is_reshaped)
+
     def _forward_capture_fia(
         self,
         query: torch.Tensor,
@@ -327,6 +347,18 @@ class AscendMMEncoderAttention(MMEncoderAttention):
         is_reshaped = query.dim() == 4
 
         q, k, v = self._reshape_qkv_to_3d(query, key, value, bsz, q_len, kv_len)
+
+        attention_mask = get_audio_attention_mask()
+        if attention_mask is not None:
+            return self._forward_masked_audio_graph(
+                q,
+                k,
+                v,
+                attention_mask,
+                is_reshaped=is_reshaped,
+                bsz=bsz,
+                q_len=q_len,
+            )
 
         if get_encoder_forward_context().capturing:
             return self._forward_capture_fia(

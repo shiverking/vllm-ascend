@@ -18,16 +18,76 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 import torch_npu
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.v1.worker.encoder_cudagraph import BudgetGraphMetadata, EncoderCudaGraphManager
 
-from vllm_ascend.utils import vllm_version_is, weak_ref_tensors
+from vllm_ascend.ascend_config import QWEN3_ASR_ARCHITECTURES
+from vllm_ascend.utils import is_310p, vllm_version_is, weak_ref_tensors
+from vllm_ascend.worker.audio_frontend_acl_graph import normalize_frontend_batches
+
+AUDIO_ATTENTION_ALIGNMENT = 128
+_FULL_ATTENTION_WINDOW = 2**31 - 1
+_audio_attention_mask: ContextVar[torch.Tensor | None] = ContextVar("audio_attention_mask", default=None)
+
+
+def get_audio_attention_mask() -> torch.Tensor | None:
+    return _audio_attention_mask.get()
+
+
+@contextmanager
+def use_audio_attention_mask(mask: torch.Tensor):
+    token = _audio_attention_mask.set(mask)
+    try:
+        yield
+    finally:
+        _audio_attention_mask.reset(token)
+
+
+def masked_audio_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    mask: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Run packed self-attention with a static-address device mask."""
+    if mask.ndim != 2 or mask.shape[0] != mask.shape[1]:
+        raise ValueError("Audio encoder graph attention requires a square mask")
+    attention_tokens = mask.shape[0]
+    tokens, heads, head_size = query.shape
+    if key.shape != query.shape or value.shape != query.shape:
+        raise ValueError("Audio encoder graph attention requires equal Q/K/V shapes")
+    if attention_tokens < tokens or attention_tokens % AUDIO_ATTENTION_ALIGNMENT:
+        raise ValueError("Invalid audio encoder graph attention mask size")
+
+    def to_bnsd(tensor: torch.Tensor) -> torch.Tensor:
+        if attention_tokens > tokens:
+            tensor = F.pad(tensor, (0, 0, 0, 0, 0, attention_tokens - tokens))
+        return tensor.transpose(0, 1).unsqueeze(0).contiguous()
+
+    output = torch_npu.npu_prompt_flash_attention(
+        to_bnsd(query),
+        to_bnsd(key),
+        to_bnsd(value),
+        atten_mask=mask,
+        num_heads=heads,
+        num_key_value_heads=heads,
+        scale_value=scale,
+        pre_tokens=_FULL_ATTENTION_WINDOW,
+        next_tokens=_FULL_ATTENTION_WINDOW,
+        input_layout="BNSD",
+        sparse_mode=0,
+    )
+    return output.transpose(1, 2).contiguous().view(attention_tokens, heads, head_size)[:tokens]
+
 
 # ---------------------------------------------------------------------------
 # Per–encoder-budget ACL graph bookkeeping (ViT FIA tasks)
@@ -260,16 +320,73 @@ class EncoderAclGraphManager(EncoderCudaGraphManager):
         super().__init__(*args, **kwargs)
         self.graph_pool = current_platform.get_global_graph_pool()
         self.update_stream: torch.npu.Stream | None = None
+        self._is_qwen3_asr = self.model.__class__.__name__ in QWEN3_ASR_ARCHITECTURES
+        self._qwen_audio_pool = None
+        if not self._is_qwen3_asr or not self.config.modalities:
+            return
+
+        tower = self.model.audio_tower
+        if (
+            self.vllm_config.parallel_config.tensor_parallel_size != 1
+            or tower.dtype != torch.float16
+            or tower.device.type != "npu"
+            or self.vllm_config.model_config.enforce_eager
+        ):
+            return
+
+        from vllm_ascend.worker.qwen3_audio_encoder_graph import Qwen3AudioEncoderGraphPool
+
+        additional_config = self.vllm_config.additional_config or {}
+        frontend_batches = additional_config.get("audio_encoder_frontend_graph_batches", [])
+        gather = additional_config.get("audio_encoder_graph_gather", False)
+        if is_310p():
+            if frontend_batches or gather:
+                logger.warning(
+                    "Audio encoder CNN graph and graph gather are unavailable on this device; using Body graphs"
+                )
+            frontend_batches = []
+            gather = False
+        window = tower.get_attention_window_tokens()
+        budgets = self.vllm_config.compilation_config.encoder_cudagraph_token_budgets or [
+            max(1, window // 4),
+            window,
+            2 * window,
+            4 * window,
+        ]
+        self._qwen_audio_pool = Qwen3AudioEncoderGraphPool(
+            self.model,
+            self.device,
+            budgets,
+            frontend_batches=normalize_frontend_batches(frontend_batches, tower.conv_chunksize),
+            gather=gather,
+        )
+        self.token_budgets = list(self._qwen_audio_pool.budgets)
 
     def capture(self, graph_pool: Any | None = None):
         encoder_graph_pool = graph_pool if graph_pool is not None else self.graph_pool
         self.graph_pool = encoder_graph_pool
+
+        if self._is_qwen3_asr:
+            if self._qwen_audio_pool is not None:
+                self._qwen_audio_pool.capture(encoder_graph_pool)
+            return
 
         set_encoder_graph_params(self.token_budgets)
 
         super().capture(graph_pool=encoder_graph_pool)
 
         weak_ref_workspaces()
+
+    def supports_modality(self, modality: str) -> bool:
+        if self._is_qwen3_asr:
+            return modality == "audio" and self._qwen_audio_pool is not None
+        return super().supports_modality(modality)
+
+    def execute(self, mm_kwargs: dict[str, Any]) -> list[torch.Tensor]:
+        if self._qwen_audio_pool is not None:
+            projected, _ = self._qwen_audio_pool.execute(mm_kwargs)
+            return projected
+        return super().execute(mm_kwargs)
 
     def _capture_budget_graph(self, token_budget: int, path: str = "default"):
         logger.debug(

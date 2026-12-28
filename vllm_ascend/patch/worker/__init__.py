@@ -87,3 +87,7 @@ if _V2_MODEL_RUNNER_SUPPORTED:
 # only patch routed experts capture in main2main.
 if _V2_MODEL_RUNNER_SUPPORTED:
     import vllm_ascend.patch.worker.patch_routed_experts_capture  # noqa
+
+if vllm_version_is("0.23.0"):
+    import vllm_ascend.patch.worker.patch_external_draft  # noqa
+    import vllm_ascend.patch.worker.patch_external_draft_first_verify  # noqa

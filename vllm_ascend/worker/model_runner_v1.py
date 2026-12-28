@@ -103,7 +103,11 @@ from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
 # yapf: enable
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionBackend,
+    AscendAttentionMetadataBuilder,
+    AscendAttentionState,
+)
 from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSACPMetadataBuilder
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
@@ -169,9 +173,13 @@ from vllm_ascend.utils import (
     sparse_kv_cache_has_indexer,
     vllm_version_is,
 )
+from vllm_ascend.worker.asr_input_prepare_graph import install as install_input_prepare_graph
 from vllm_ascend.worker.asr_megakernel import ASRMegaKernel, ASRStep
+from vllm_ascend.worker.asr_rejection_output import install as install_rejection_output
+from vllm_ascend.worker.asr_spec_decode_metadata import SyncSpecDecodeMetadata
 from vllm_ascend.worker.npu_input_batch import NPUInputBatch
 from vllm_ascend.worker.pcp_utils import PCPAsyncSpecDecodeRebuildResult, PCPManager
+from vllm_ascend.worker.sync_input_metadata import install as install_sync_input_metadata
 from vllm_ascend.worker.utils import AscendKVBlockZeroer, copy_snapshot_to_gpu
 
 from vllm_ascend.ascend_forward_context import (  # isort: skip
@@ -607,6 +615,23 @@ class NPUModelRunner(GPUModelRunner):
             self.kvcomp_meta_data = initialize_kvcomp_metadata(max_num_reqs=self.max_num_reqs,
                 block_size=self.block_size, device=self.device, vllm_config=self.vllm_config,
                 parallel_config=self.parallel_config, dtype=self.dtype)
+        # Install before model loading/capture so recorded tensor addresses stay fixed.
+        self._input_prepare_graph = install_input_prepare_graph(self, prepare_inputs=NPUModelRunner._prepare_inputs)
+        self._rejection_output_buffer = install_rejection_output(self)
+        self._spec_decode_metadata_packer = (
+            SyncSpecDecodeMetadata(
+                self, upload_owner=(self._input_prepare_graph if self._input_prepare_graph.fuse_handoff else None)
+            )
+            if self._input_prepare_graph is not None
+            and (self.vllm_config.additional_config or {}).get("asr_input_prepare_graph", {}).get(
+                "pack_spec_metadata", True
+            )
+            else None
+        )
+        self._sync_input_metadata = install_sync_input_metadata(self, prepare_inputs=NPUModelRunner._prepare_inputs)
+        if self._sync_input_metadata is not None:
+            logger.info("ASR_SYNC_INPUT_PACKING enabled=True capacity_bytes=%d",
+                        self._sync_input_metadata.device.numel())
 
     @property
     def use_cp(self) -> bool:
@@ -822,6 +847,8 @@ class NPUModelRunner(GPUModelRunner):
         num_reqs: int,
         cudagraph_runtime_mode: CUDAGraphMode | None = None,
         batch_desc_num_reqs: int | None = None,
+        *,
+        defer_upload: bool = False,
     ) -> int:
         """
         This function is only designed to satisfied the constraint that when the layout is TND,
@@ -859,7 +886,8 @@ class NPUModelRunner(GPUModelRunner):
                 query_start_loc.np[num_reqs_padded + 1] = num_tokens_padded
                 num_reqs_padded = num_reqs_padded + 1
 
-        copy_snapshot_to_gpu(query_start_loc)
+        if not defer_upload:
+            copy_snapshot_to_gpu(query_start_loc)
 
         return num_reqs_padded
 
@@ -884,9 +912,15 @@ class NPUModelRunner(GPUModelRunner):
         num_reqs = self.input_batch.num_reqs
         assert num_reqs > 0
 
+        input_prepare_bucket = (
+            self._input_prepare_graph.select(total_num_scheduled_tokens)
+            if self._input_prepare_graph is not None else None
+        )
+
         # OPTIMIZATION: Start copying the block table first.
         # This way, we can overlap the copy with the following CPU operations.
-        self.input_batch.block_table.commit_block_table(num_reqs)
+        if input_prepare_bucket is None or not self._input_prepare_graph.packs_block_tables:
+            self.input_batch.block_table.commit_block_table(num_reqs)
 
         req_indices = np.repeat(self.arange_np[:num_reqs], num_scheduled_tokens)
 
@@ -1069,7 +1103,8 @@ class NPUModelRunner(GPUModelRunner):
 
         self.query_start_loc.np[0] = 0
         self.query_start_loc.np[1 : num_reqs + 1] = cu_num_tokens
-        copy_snapshot_to_gpu(self.query_start_loc)
+        if input_prepare_bucket is None:
+           copy_snapshot_to_gpu(self.query_start_loc)
 
         # Now, query_start_loc is padded.
         # But gdn needs an unpadded one.
@@ -1093,8 +1128,9 @@ class NPUModelRunner(GPUModelRunner):
         )
         self.optimistic_seq_lens_cpu[num_reqs:].fill_(0)
 
-        # Fill unused with -1. Needed for reshape_and_cache in attention_cp
-        self.query_start_loc.gpu[num_reqs + 1 :].fill_(-1)
+        # Fill unused with -1. The preparation graph does this on its replay.
+        if input_prepare_bucket is None:
+            self.query_start_loc.gpu[num_reqs + 1:].fill_(-1)
 
         # Copy the tensors to the NPU.
         self._prepare_input_ids(scheduler_output, num_reqs, total_num_scheduled_tokens, cu_num_tokens)
@@ -1145,127 +1181,159 @@ class NPUModelRunner(GPUModelRunner):
         discard_request_indices = np.nonzero(discard_requests_mask)[0]
         self.num_discarded_requests = len(discard_request_indices)
         self.discard_request_indices.np[: self.num_discarded_requests] = discard_request_indices
-        self.discard_request_indices.copy_to_gpu(self.num_discarded_requests)
+        if input_prepare_bucket is None:
+            self.discard_request_indices.copy_to_gpu(self.num_discarded_requests)
         
         self.discard_request_mask.np[:num_reqs] = discard_requests_mask
-        self.discard_request_mask.copy_to_gpu(num_reqs)
+        if input_prepare_bucket is None:
+            self.discard_request_mask.copy_to_gpu(num_reqs)
 
         # Sync num_accepted_tokens from CPU (set by
         # _update_states_after_model_execute for hybrid models).
         if self.num_accepted_tokens_event is not None:
-            self.num_accepted_tokens_event.synchronize()
+            # The opt-in preparation owner rejects hybrid and async runners.
+            # Dense speculation allocates this event but never records it;
+            # preserve the CPU count copy without an unnecessary host wait.
+            if getattr(self, "_input_prepare_graph", None) is None:
+                self.num_accepted_tokens_event.synchronize()
             self._sync_num_accepted_tokens(
                 num_reqs, has_prev_mapping=bool(prev_req_id_to_index)
             )
             self.num_accepted_tokens.np[num_reqs:].fill(1)
-            self.num_accepted_tokens.copy_to_gpu()
+            if input_prepare_bucket is None:
+                self.num_accepted_tokens.copy_to_gpu()
         else:
             self.num_accepted_tokens.np.fill(1)
-            self.num_accepted_tokens.gpu.fill_(1)
+            if input_prepare_bucket is None:
+                self.num_accepted_tokens.gpu.fill_(1)
 
         # Update num_computed_tokens on GPU. In async spec decode,
         # CPU values are optimistic (all drafts accepted). The kernel
         # corrects on GPU using the previous step's
         # valid_sampled_token_count_gpu. Otherwise, just copy from CPU.
         valid_sampled_token_count_gpu = self.valid_sampled_token_count_gpu
-        if self.use_async_spec_decode:
-            computed_token_tensor_cpu = self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs].to(
-                device=self.device, non_blocking=True
+        if input_prepare_bucket is not None:
+            prepare = (
+                self._input_prepare_graph.stage
+                if self._input_prepare_graph.fuse_handoff and not lmhead_tp_enable()
+                else self._input_prepare_graph.replay
             )
-        if (
-            self.use_async_spec_decode
-            and valid_sampled_token_count_gpu is not None
-            and prev_req_id_to_index
-        ):
-            if prev_positions_gpu is None:
-                self.prev_positions.copy_to_gpu(num_reqs)
-            self.prev_num_draft_tokens.copy_to_gpu()
-            update_num_computed_tokens_for_batch_change(
-                self.num_computed_tokens,
-                self.num_accepted_tokens.gpu[:num_reqs],
-                self.prev_positions.gpu[:num_reqs],
-                valid_sampled_token_count_gpu,
-                self.prev_num_draft_tokens.gpu,
-                computed_token_tensor_cpu,
+            prepare(
+                input_prepare_bucket,
+                self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs].numpy(),
+                self.optimistic_seq_lens_cpu[:num_reqs].numpy(),
+                positions_np[:total_num_scheduled_tokens],
+                self.query_start_loc.np[:num_reqs + 1],
+                discard_requests_mask,
+                discard_request_indices,
             )
-        else:
-            self.num_computed_tokens[:num_reqs].copy_(
-                self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
-                non_blocking=True,
-            )
-
-        self.req_indices.np[:total_num_scheduled_tokens] = req_indices
-        self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
-        req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
-
-        self.query_pos.copy_to_gpu(total_num_scheduled_tokens)
-        self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
-        self.num_scheduled_tokens.copy_to_gpu(num_reqs)
-        num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
-
-        pcp_manager = getattr(self, "pcp_manager", None)
-        if pcp_manager is not None:
-            cp_async_rebuild = pcp_manager.rebuild_async_spec_decode_inputs(
-                use_async_spec_decode=self.use_async_spec_decode,
-                valid_sampled_token_count_gpu=valid_sampled_token_count_gpu,
-                prev_req_id_to_index=prev_req_id_to_index,
-                prev_positions_gpu=prev_positions_gpu,
-                with_prefill=with_prefill,
-                enable_prompt_embeds=self.enable_prompt_embeds,
-                has_req_prompt_embeds=bool(self.input_batch.req_prompt_embeds),
-                supports_mm_inputs=self.supports_mm_inputs,
-                num_reqs=num_reqs,
-                total_num_scheduled_tokens=total_num_scheduled_tokens,
-                req_indices=req_indices,
-                req_indices_gpu=req_indices_gpu,
-                position_pcp=position_pcp if self.pcp_size > 1 else None,
-                query_pos_gpu=self.query_pos.gpu,
-                query_pos_np=self.query_pos.np,
-                positions=self.positions,
-                positions_np=positions_np,
-                num_computed_tokens=self.num_computed_tokens,
-                num_computed_tokens_cpu=self.input_batch.num_computed_tokens_cpu,
-                prev_positions_np=self.prev_positions.np,
-                prev_num_draft_tokens_np=self.prev_num_draft_tokens.np,
-                valid_sampled_token_count_event=self.valid_sampled_token_count_event,
-                valid_sampled_token_count_cpu=self.valid_sampled_token_count_cpu,
-                input_batch=self.input_batch,
-                input_ids=self.input_ids,
-                scheduler_output=scheduler_output,
-                arange_np=self.arange_np,
-                cu_num_tokens=cu_num_tokens,
-                draft_token_ids=self._draft_token_ids,  # type: ignore[has-type]
-                num_spec_tokens=self.num_spec_tokens,
-                prepare_input_ids=self._prepare_input_ids,
+        elif self._sync_input_metadata is not None:
+            # CPU positions/lengths above are authoritative in synchronous ASR.
+            # One copy replaces four H2Ds and device index/cast/add/fill launches.
+            self._sync_input_metadata.prepare(
+                self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs].numpy(),
+                self.optimistic_seq_lens_cpu[:num_reqs].numpy(),
+                positions_np[:total_num_scheduled_tokens],
             )
         else:
-            cp_async_rebuild = PCPAsyncSpecDecodeRebuildResult(
-                rebuilt=False,
-                positions_ready_on_device=False,
-            )
+            if self.use_async_spec_decode:
+                computed_token_tensor_cpu = self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs].to(
+                    device=self.device, non_blocking=True
+                )
+            if (
+                self.use_async_spec_decode
+                and valid_sampled_token_count_gpu is not None
+                and prev_req_id_to_index
+            ):
+                if prev_positions_gpu is None:
+                    self.prev_positions.copy_to_gpu(num_reqs)
+                self.prev_num_draft_tokens.copy_to_gpu()
+                update_num_computed_tokens_for_batch_change(
+                    self.num_computed_tokens,
+                    self.num_accepted_tokens.gpu[:num_reqs],
+                    self.prev_positions.gpu[:num_reqs],
+                    valid_sampled_token_count_gpu,
+                    self.prev_num_draft_tokens.gpu,
+                    computed_token_tensor_cpu,
+                )
+            else:
+                self.num_computed_tokens[:num_reqs].copy_(
+                    self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs],
+                    non_blocking=True,
+                )
 
-        if cp_async_rebuild.positions_ready_on_device:
-            pass
-        elif self.pcp_size > 1 or cp_async_rebuild.rebuilt:
-            # PCP and async rebuild both compute the correct positions on CPU.
-            # Copy positions_np to GPU so input_ids and positions stay aligned.
+            self.req_indices.np[:total_num_scheduled_tokens] = req_indices
+            self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
+            req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
 
-            self.positions[:total_num_scheduled_tokens].copy_(
-                torch.from_numpy(
-                    positions_np[:total_num_scheduled_tokens]
-                ).to(self.device),
-                non_blocking=True,
-            )
-        else:
-            self.positions[:total_num_scheduled_tokens] = (
-                self.num_computed_tokens[req_indices_gpu].to(torch.int64)
-                + self.query_pos.gpu[:total_num_scheduled_tokens]
-            )
+            self.query_pos.copy_to_gpu(total_num_scheduled_tokens)
+            self.num_scheduled_tokens.np[:num_reqs] = num_scheduled_tokens
+            self.num_scheduled_tokens.copy_to_gpu(num_reqs)
+            num_scheduled_tokens_gpu = self.num_scheduled_tokens.gpu[:num_reqs]
 
-        self.seq_lens[:num_reqs] = (
-            self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
-        )
-        self.seq_lens[num_reqs:].fill_(0)
+            pcp_manager = getattr(self, "pcp_manager", None)
+            if pcp_manager is not None:
+                cp_async_rebuild = pcp_manager.rebuild_async_spec_decode_inputs(
+                    use_async_spec_decode=self.use_async_spec_decode,
+                    valid_sampled_token_count_gpu=valid_sampled_token_count_gpu,
+                    prev_req_id_to_index=prev_req_id_to_index,
+                    prev_positions_gpu=prev_positions_gpu,
+                    with_prefill=with_prefill,
+                    enable_prompt_embeds=self.enable_prompt_embeds,
+                    has_req_prompt_embeds=bool(self.input_batch.req_prompt_embeds),
+                    supports_mm_inputs=self.supports_mm_inputs,
+                    num_reqs=num_reqs,
+                    total_num_scheduled_tokens=total_num_scheduled_tokens,
+                    req_indices=req_indices,
+                    req_indices_gpu=req_indices_gpu,
+                    position_pcp=position_pcp if self.pcp_size > 1 else None,
+                    query_pos_gpu=self.query_pos.gpu,
+                    query_pos_np=self.query_pos.np,
+                    positions=self.positions,
+                    positions_np=positions_np,
+                    num_computed_tokens=self.num_computed_tokens,
+                    num_computed_tokens_cpu=self.input_batch.num_computed_tokens_cpu,
+                    prev_positions_np=self.prev_positions.np,
+                    prev_num_draft_tokens_np=self.prev_num_draft_tokens.np,
+                    valid_sampled_token_count_event=self.valid_sampled_token_count_event,
+                    valid_sampled_token_count_cpu=self.valid_sampled_token_count_cpu,
+                    input_batch=self.input_batch,
+                    input_ids=self.input_ids,
+                    scheduler_output=scheduler_output,
+                    arange_np=self.arange_np,
+                    cu_num_tokens=cu_num_tokens,
+                    draft_token_ids=self._draft_token_ids,  # type: ignore[has-type]
+                    num_spec_tokens=self.num_spec_tokens,
+                    prepare_input_ids=self._prepare_input_ids,
+                )
+            else:
+                cp_async_rebuild = PCPAsyncSpecDecodeRebuildResult(
+                    rebuilt=False,
+                    positions_ready_on_device=False,
+                )
+
+            if cp_async_rebuild.positions_ready_on_device:
+                pass
+            elif self.pcp_size > 1 or cp_async_rebuild.rebuilt:
+                # PCP and async rebuild both compute the correct positions on CPU.
+                # Copy positions_np to GPU so input_ids and positions stay aligned.
+
+                self.positions[:total_num_scheduled_tokens].copy_(
+                    torch.from_numpy(
+                        positions_np[:total_num_scheduled_tokens]
+                    ).to(self.device),
+                    non_blocking=True,
+                )
+            else:
+                self.positions[:total_num_scheduled_tokens] = (
+                    self.num_computed_tokens[req_indices_gpu].to(torch.int64)
+                    + self.query_pos.gpu[:total_num_scheduled_tokens]
+                )
+
+            self.seq_lens[:num_reqs] = (
+                self.num_computed_tokens[:num_reqs] + num_scheduled_tokens_gpu
+            )
+            self.seq_lens[num_reqs:].fill_(0)
 
         # In async spec decode mode, optimistic_seq_lens_cpu assumes all
         # tokens from the previous speculative step were accepted. Correct it
@@ -1283,7 +1351,7 @@ class NPUModelRunner(GPUModelRunner):
 
         # For non-PCP, compute slot_mapping on GPU. PCP slot_mapping was
         # already computed on GPU before PCP split the positions.
-        if self.pcp_size <= 1:
+        if self.pcp_size <= 1 and input_prepare_bucket is None:
             self.input_batch.block_table.compute_slot_mapping(
                 num_reqs,
                 self.query_start_loc.gpu[: num_reqs + 1],
@@ -1310,6 +1378,8 @@ class NPUModelRunner(GPUModelRunner):
             if self.use_cp:
                 logits_indices = self.pcp_manager.get_logits_indices(cu_num_tokens, num_reqs, tokens_original)
                 logits_indices = logits_indices.pin_memory().to(self.device, non_blocking=True)
+            elif input_prepare_bucket is not None and self._input_prepare_graph.staged is not None:
+                logits_indices = self._input_prepare_graph.outputs["logits"][:num_reqs]
             else:
                 logits_indices = self.query_start_loc.gpu[1 : num_reqs + 1] - 1
         else:
@@ -1319,8 +1389,13 @@ class NPUModelRunner(GPUModelRunner):
             num_draft_tokens = np.zeros(num_reqs, dtype=np.int32)
             # For chunked prefills, use -1 as mask rather than 0, as guided
             # decoding may rollback speculative tokens.
-            new_schedule_reqs = [x.req_id for x in scheduler_output.scheduled_new_reqs]
-            num_decode_draft_tokens = np.full(num_reqs, -1, dtype=np.int32)
+            # These flags serve hybrid attention builders. The preparation
+            # owner is restricted to synchronous dense ASR, whose builders
+            # consume neither this CPU array nor its GPU mirror.
+            prepare_hybrid_decode_metadata = getattr(self, "_input_prepare_graph", None) is None
+            if prepare_hybrid_decode_metadata:
+                new_schedule_reqs = [x.req_id for x in scheduler_output.scheduled_new_reqs]
+                num_decode_draft_tokens = np.full(num_reqs, -1, dtype=np.int32)
             for (
                 req_id,
                 draft_token_ids,
@@ -1328,12 +1403,13 @@ class NPUModelRunner(GPUModelRunner):
                 req_idx = self.input_batch.req_id_to_index[req_id]
                 draft_len = len(draft_token_ids)
                 num_draft_tokens[req_idx] = draft_len
-                if (self.is_kv_consumer and req_id in new_schedule_reqs) or \
-                   (self.input_batch.num_computed_tokens_cpu[req_idx] >= \
-                    self.input_batch.num_prompt_tokens[req_idx]):
-                    num_decode_draft_tokens[req_idx] = draft_len
-                else:
-                    num_decode_draft_tokens[req_idx] = -1
+                if prepare_hybrid_decode_metadata:
+                    if (self.is_kv_consumer and req_id in new_schedule_reqs) or (
+                        self.input_batch.num_computed_tokens_cpu[req_idx] >= self.input_batch.num_prompt_tokens[req_idx]
+                    ):
+                        num_decode_draft_tokens[req_idx] = draft_len
+                    else:
+                        num_decode_draft_tokens[req_idx] = -1
 
             spec_decode_metadata = self._calc_spec_decode_metadata(
                 num_draft_tokens,
@@ -1344,9 +1420,13 @@ class NPUModelRunner(GPUModelRunner):
             num_sampled_tokens = num_draft_tokens + 1
 
             # For DECODE only cuda graph of some attention backends (e.g., GDN).
-            self.num_decode_draft_tokens.np[:num_reqs] = num_decode_draft_tokens
-            self.num_decode_draft_tokens.np[num_reqs:].fill(-1)
-            self.num_decode_draft_tokens.copy_to_gpu()
+            if prepare_hybrid_decode_metadata:
+                self.num_decode_draft_tokens.np[:num_reqs] = num_decode_draft_tokens
+                self.num_decode_draft_tokens.np[num_reqs:].fill(-1)
+                self.num_decode_draft_tokens.copy_to_gpu()
+        if self._input_prepare_graph is not None and self._input_prepare_graph.staged is None:
+            self._input_prepare_graph.record_upload()
+            self._log_asr_input_preparation(total_num_scheduled_tokens)
         # save logits_indices for pcp spec decode usage
         self.logits_indices = logits_indices
 
@@ -1377,6 +1457,24 @@ class NPUModelRunner(GPUModelRunner):
             total_num_scheduled_tokens,
         )
 
+    def _log_asr_input_preparation(self, tokens):
+        graph = self._input_prepare_graph
+        if graph is not None and graph.should_log():
+            logger.info(
+                "ASR_INPUT_PREPARE_GRAPH replays=%d misses=%d tokens=%d bucket=%s "
+                "spec_metadata_uploads=%d embedding_replays=%d upload_records=%d "
+                "rejection_copies=%d rejection_fallbacks=%d",
+                graph.replays,
+                graph.misses,
+                tokens,
+                graph.last_bucket,
+                self._spec_decode_metadata_packer.uploads if self._spec_decode_metadata_packer is not None else 0,
+                graph.embedding_replays,
+                graph.upload_records,
+                self._rejection_output_buffer.copies if self._rejection_output_buffer is not None else 0,
+                self._rejection_output_buffer.fallbacks if self._rejection_output_buffer is not None else 0,
+            )
+
     def _preprocess(
         self,
         scheduler_output: "SchedulerOutput",
@@ -1390,6 +1488,10 @@ class NPUModelRunner(GPUModelRunner):
         dict[str, Any],
         ECConnectorOutput | None,
     ]:
+        if self._input_prepare_graph is not None:
+            prepared = self._input_prepare_graph.preprocess_result(scheduler_output, num_input_tokens)
+            if prepared is not None:
+                return prepared
         restore_state = None
 
         # For PCP, local worker token count can differ from scheduler global count.
@@ -1532,6 +1634,16 @@ class NPUModelRunner(GPUModelRunner):
         cu_num_scheduled_tokens: np.ndarray,
         num_pcp_pads: np.ndarray | None,
     ) -> SpecDecodeMetadata:
+        if (
+            self._spec_decode_metadata_packer is not None
+            and not self.use_async_scheduling
+            and not self.use_async_spec_decode
+            and self.pcp_size == 1
+            and self.input_batch.prev_sampled_token_ids is None
+        ):
+            return self._spec_decode_metadata_packer.prepare(
+                num_draft_tokens, cu_num_scheduled_tokens, self.input_ids.np, SpecDecodeMetadata
+            )
         # Inputs:
         # cu_num_scheduled_tokens:  [  4, 104, 107, 207, 209]
         # num_draft_tokens:         [  3,   0,   2,   0,   1]
@@ -2151,7 +2263,15 @@ class NPUModelRunner(GPUModelRunner):
                         should_ubatch,
                         num_tokens_across_dp,
                     )
-
+                    logger.debug(
+                        "[GRAPH DISPATCH] scheduled=%s actual_tokens=%d "
+                        "actual_reqs=%d mode=%s bucket=%d",
+                        num_scheduled_tokens_np[:num_reqs].tolist(),
+                        num_tokens_unpadded,
+                        num_reqs,
+                        cudagraph_mode.name,
+                        batch_desc.num_tokens,
+                    )
                 num_tokens_padded = batch_desc.num_tokens
                 num_reqs_padded = batch_desc.num_reqs if batch_desc.num_reqs is not None else num_reqs
                 ubatch_slices, ubatch_slices_padded = maybe_create_ubatch_slices(
@@ -2238,9 +2358,26 @@ class NPUModelRunner(GPUModelRunner):
                         num_reqs,
                         cudagraph_mode,
                         batch_desc.num_reqs,
+                        defer_upload=(
+                            self._input_prepare_graph is not None and self._input_prepare_graph.staged is not None
+                        ),
                     )
 
+                input_layout_prepared = False
+                if self._input_prepare_graph is not None:
+                    self._input_prepare_graph.finish(
+                        num_tokens_padded,
+                        num_reqs_padded,
+                        scheduler_output=scheduler_output,
+                        allow_embedding=not has_ec_transfer(),
+                    )
+                    input_layout_prepared = self._input_prepare_graph.covers_padding(
+                        num_tokens_unpadded, num_tokens_padded, num_reqs, num_reqs_padded
+                    )
+                    self._log_asr_input_preparation(num_tokens_unpadded)
+
                 (attn_metadata, spec_decode_common_attn_metadata) = self._build_attention_metadata(
+                    input_layout_prepared=input_layout_prepared,
                     num_tokens=num_tokens_unpadded
                     if not (self.use_cp and self.pcp_manager.pcp_use_hybrid_attn)
                     else total_num_scheduled_tokens,
@@ -2723,12 +2860,21 @@ class NPUModelRunner(GPUModelRunner):
             else:
                 # Includes spec decode tokens.
                 # parse_output returns (list[list[int]], LogprobsLists | None)
-                valid_sampled_token_ids, logprobs_lists = RejectionSampler.parse_output(
-                    sampled_token_ids,
-                    self.input_batch.vocab_size,
-                    discard_sampled_tokens_req_indices,
-                    logprobs_tensors=logprobs_tensors,
-                )
+                if self._rejection_output_buffer is not None:
+                    valid_sampled_token_ids, logprobs_lists = self._rejection_output_buffer.parse(
+                        sampled_token_ids,
+                        self.input_batch.vocab_size,
+                        discard_sampled_tokens_req_indices,
+                        parser=RejectionSampler.parse_output,
+                        logprobs_tensors=logprobs_tensors,
+                    )
+                else:
+                    valid_sampled_token_ids, logprobs_lists = RejectionSampler.parse_output(
+                        sampled_token_ids,
+                        self.input_batch.vocab_size,
+                        discard_sampled_tokens_req_indices,
+                        logprobs_tensors=logprobs_tensors,
+                    )
         else:
             valid_sampled_token_ids = []
             invalid_req_indices = discard_sampled_tokens_req_indices.tolist()
@@ -3063,6 +3209,7 @@ class NPUModelRunner(GPUModelRunner):
         num_scheduled_tokens: dict[str, int] | None = None,
         num_scheduled_tokens_np: np.ndarray | None = None,
         cascade_attn_prefix_lens: list[list[int]] | None = None,
+        input_layout_prepared: bool = False,
     ) -> tuple[PerLayerAttnMetadata, CommonAttentionMetadata | None]:
         """
         :return: tuple[attn_metadata, spec_decode_common_attn_metadata]
@@ -3139,7 +3286,7 @@ class NPUModelRunner(GPUModelRunner):
                 blk_table_tensor = blk_table.get_device_tensor()[:num_reqs_padded]
                 # Fill unused with -1. Needed for reshape_and_cache in full cuda
                 # graph mode. `blk_table_tensor` -1 to match mamba PAD_SLOT_ID
-                if self.pcp_size == 1:
+                if self.pcp_size == 1 and not input_layout_prepared:
                     slot_mapping[num_tokens:num_tokens_padded].fill_(-1)
                     blk_table_tensor[num_reqs:num_reqs_padded].fill_(0)
             if self.pcp_size > 1:
@@ -3228,6 +3375,8 @@ class NPUModelRunner(GPUModelRunner):
             )
 
             extra_attn_metadata_args = {}
+            if input_layout_prepared and type(builder) is AscendAttentionMetadataBuilder:
+                extra_attn_metadata_args["reuse_query_start_loc"] = True
             if use_spec_decode and isinstance(builder, GDNAttentionMetadataBuilder):
                 assert ubid is None, "UBatching not supported with GDN yet"
                 extra_attn_metadata_args = dict(
@@ -5122,6 +5271,21 @@ class NPUModelRunner(GPUModelRunner):
         parent_module_name = _get_gpu_model_runner_module_name(self)
         with _torch_cuda_wrapper(), _replace_gpu_model_runner_function_wrapper(parent_module_name):
             cuda_graph_size = GPUModelRunner.capture_model(self)
+
+        # KV tables and decoder output addresses are final now. Capture the
+        # independent preparation graph once, never on the request hot path.
+        if self._input_prepare_graph is not None:
+            cuda_graph_size += self._input_prepare_graph.capture()
+            logger.info(
+                "ASR_INPUT_PREPARE_GRAPH_READY graphs=%d token_sizes=%s reserved_bytes=%d "
+                "embedding_graphs=%d fuse_handoff=%s cpu_slot_mapping=%s",
+                len(self._input_prepare_graph.entries),
+                self._input_prepare_graph.token_sizes,
+                self._input_prepare_graph.reserved_bytes,
+                len(self._input_prepare_graph.embedding_entries),
+                self._input_prepare_graph.fuse_handoff,
+                self._input_prepare_graph.packs_block_tables,
+            )
 
         mgr = self.encoder_cudagraph_manager
         if mgr is not None and hasattr(self, "update_stream"):

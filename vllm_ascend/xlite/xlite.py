@@ -260,6 +260,7 @@ class LlamaXliteModel(XliteModel):
         "Qwen2ForCausalLM",
         "Qwen3ForCausalLM",
         "Qwen3VLForConditionalGeneration",
+        "Qwen3ASRForConditionalGeneration"
     ]
 
     def _build_model_config(self) -> None:

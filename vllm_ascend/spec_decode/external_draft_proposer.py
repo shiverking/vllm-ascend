@@ -1,7 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""One-shot rollback proposals from the streaming Qwen3-ASR frontend."""
+"""Streaming ASR rollback and optional first-verification draft rejoining."""
 
 from vllm.logger import logger
+
+from vllm_ascend.spec_decode.external_draft_rejoin import first_mismatch, next_draft
+
+EXTERNAL_DRAFT_ATTR = "_external_draft_tokens"
+EXTERNAL_DRAFT_FIRST_VERIFY_KEY = "ascend_external_draft_first_verify"
+EXTERNAL_DRAFT_POLICY_KEY = "ascend_external_draft_rejoin"
+EXTERNAL_DRAFT_FIRST_VERIFY_ATTR = "_external_draft_first_verify"
+EXTERNAL_DRAFT_POLICIES_ATTR = "_external_draft_policies"
+EXTERNAL_DRAFT_LAST_PROPOSAL_ATTR = "_external_draft_last_proposal"
+EXTERNAL_DRAFT_ALIGNED_BLOCKED_ATTR = "_external_draft_aligned_blocked"
+EXTERNAL_DRAFT_FIRST_MISMATCH_NGRAM_KEY = "ascend_external_draft_ngram_after_first_mismatch"
+EXTERNAL_DRAFT_FIRST_MISMATCH_NGRAM_ATTR = "_external_draft_first_mismatch_ngram"
 
 
 class AscendExternalDraftProposer:
@@ -32,10 +44,20 @@ class AscendExternalDraftProposer:
         if self.runner is None:
             return drafts
         batch = self.runner.input_batch
+        first_verify = getattr(batch, EXTERNAL_DRAFT_FIRST_VERIFY_ATTR, ())
+        unsupported = getattr(batch, "spec_decode_unsupported_reqs", ())
         for i, tokens in enumerate(sampled_token_ids):
+            if not tokens:
+                continue
+            req_id = batch.req_ids[i]
+            if req_id in unsupported:
+                continue
+            if req_id in first_verify:
+                drafts[i] = self._rejoin(req_id, tokens)
+                continue
             if len(tokens) != 1:
                 continue
-            req = self.runner.requests[batch.req_ids[i]]
+            req = self.runner.requests[req_id]
             if len(req.output_token_ids) != 1:
                 continue
             params = req.sampling_params
@@ -56,3 +78,46 @@ class AscendExternalDraftProposer:
             if all(type(token) is int and 0 <= token < batch.vocab_size for token in suffix):
                 drafts[i] = list(suffix)
         return drafts
+
+    def _rejoin(self, req_id, sampled_ids):
+        batch = self.runner.input_batch
+        req = self.runner.requests[req_id]
+        params = req.sampling_params
+        # Bookkeeping already appended the sampled IDs. Read only confirmed IDs,
+        # never the speculative suffix still present in the input buffer.
+        confirmed = req.output_token_ids
+        remaining = self.runner.max_model_len - req.num_prompt_tokens - len(confirmed) - 1
+        if params.max_tokens is not None:
+            remaining = min(remaining, params.max_tokens - len(confirmed) - 1)
+        if remaining <= 0 or sampled_ids[-1] == params.eos_token_id or sampled_ids[-1] in params.stop_token_ids:
+            return []
+
+        candidate = getattr(batch, EXTERNAL_DRAFT_ATTR)[req_id]
+        policy = getattr(batch, EXTERNAL_DRAFT_POLICIES_ATTR)[req_id]
+        retry = req_id in getattr(batch, EXTERNAL_DRAFT_FIRST_MISMATCH_NGRAM_ATTR)
+        last_proposals = getattr(batch, EXTERNAL_DRAFT_LAST_PROPOSAL_ATTR)
+        blocked = getattr(batch, EXTERNAL_DRAFT_ALIGNED_BLOCKED_ATTR)
+        previous = last_proposals.get(req_id)
+        mismatch = first_mismatch(candidate, confirmed)
+        if retry and mismatch == 0:
+            if first_mismatch(candidate[1:], confirmed[1:]) is not None:
+                blocked.add(req_id)
+        elif previous and previous[0] == "aligned" and len(sampled_ids) <= 1:
+            blocked.add(req_id)
+        after_retry = retry and mismatch == 0 and req_id in blocked
+        strategy = policy if after_retry or mismatch not in (None, 0) else "aligned"
+        if strategy == "aligned" and req_id in blocked:
+            return []
+        proposal = next_draft(
+            candidate,
+            confirmed,
+            policy=policy,
+            max_draft_tokens=min(self.width, remaining),
+            after_aligned_retry=after_retry,
+        )
+        if not proposal or (not after_retry and previous and len(sampled_ids) <= 1 and proposal == previous[1]):
+            return []
+        if not all(type(token) is int and 0 <= token < batch.vocab_size for token in proposal):
+            return []
+        last_proposals[req_id] = (strategy, proposal)
+        return list(proposal)

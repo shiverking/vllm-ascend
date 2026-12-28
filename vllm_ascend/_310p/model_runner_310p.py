@@ -17,6 +17,9 @@
 
 from __future__ import annotations
 
+import json
+import logging
+
 import math
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -27,7 +30,7 @@ import torch
 import torch.nn as nn
 import torch_npu
 from vllm.config import CUDAGraphMode
-from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.parallel_state import get_pp_group, is_global_first_rank
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
@@ -37,6 +40,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     EncoderOnlyAttentionSpec,
+    FullAttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
     MambaSpec,
@@ -51,6 +55,14 @@ from vllm_ascend._310p.npu_input_batch import NPUInputBatch310 as NPUInputBatch
 from vllm_ascend._310p.ops.rotary_embedding import prepare_mrope_cos_sin_slices_from_runner
 from vllm_ascend._310p.sample.rejection_sampler import AscendRejectionSampler310
 from vllm_ascend._310p.sample.sampler import AscendSampler310
+from vllm_ascend._310p.token_graph import (
+    NativeGraphArena,
+    TokenGraphArena,
+    TokenGraphConfig,
+    classify_graph_family,
+    validate_token_graph_config,
+)
+from vllm_ascend._310p.token_graph_dispatcher import TokenGraphDispatcher310
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.spec_decode.utils import (
     update_num_computed_tokens_for_batch_change,
@@ -78,9 +90,31 @@ class NPUModelRunner310(NPUModelRunner):
     # Inherited from parent runner; annotated here to satisfy strict type checks.
     uniform_decode_query_len: int
     _spec_dummy_capture: bool = False
+    token_graph_config: TokenGraphConfig = TokenGraphConfig()
+    _token_graph_active: bool = False
+    _token_graph_dummy: bool = False
+    _token_graph_warmup: bool = False
+    _native_graph_active: bool = False
+    _phase_graph_family: str = "token"
+    _capture_graph_family: str = "token"
+    _native_graph_warmup: bool = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.token_graph_config = TokenGraphConfig.from_vllm(self.vllm_config)
+        self._token_graph_active = False
+        self._token_graph_arena = None
+        self._native_graph_arenas = {}
+        if self.token_graph_config.enabled:
+            validate_token_graph_config(self.vllm_config)
+            if self.enable_enpu or self.is_mm_prefix_lm:
+                raise ValueError("token_graph_310p does not support ENPU or prefix-LM attention")
+            if not hasattr(torch_npu, "_npu_paged_attention_splitfuse_v2"):
+                raise ValueError("token_graph_310p requires compressed splitfuse_v2")
+            if self.token_graph_config.phase_routing and not hasattr(torch_npu, "_npu_flash_attention"):
+                raise ValueError("phase_routing requires flash_attention with normal masking")
+            self.cudagraph_dispatcher = TokenGraphDispatcher310(self.vllm_config)
+            logger.warning("Experimental 310P token graphs enabled; validate qLens and request-count replay on device.")
         self.input_batch = NPUInputBatch(
             max_num_reqs=self.max_num_reqs,
             max_model_len=max(self.model_config.max_model_len, self.max_encoder_len),
@@ -124,11 +158,13 @@ class NPUModelRunner310(NPUModelRunner):
 
     @contextmanager
     def temporary_modify_uniform_decode_query_len(self):
-        # This is only needed for the 310P ngram path where dispatcher uses q_len=1
-        # while runner's default uniform_decode_query_len remains 1 + num_spec_tokens.
-        # TODO: remove this temporary override after upstream supports independent
-        # decode capture query_len for backend-specific paths.
-        if self.speculative_config is None or self.speculative_config.method != "ngram":
+        # Token graphs are keyed by total tokens, not speculative query length.
+        # Prevent upstream FULL graph setup from rounding/deduplicating every
+        # bucket to multiples of 1 + num_spec_tokens. Keep the legacy ngram
+        # override too, and restore the real runner query length after setup.
+        token_graph_enabled = self.token_graph_config.enabled
+        ngram = self.speculative_config is not None and self.speculative_config.method == "ngram"
+        if not token_graph_enabled and not ngram:
             yield
             return
 
@@ -153,6 +189,35 @@ class NPUModelRunner310(NPUModelRunner):
         force_num_active_loras: int | None = None,
         num_encoder_reqs: int = 0,
     ):
+        if self.token_graph_config.enabled:
+            family = (getattr(self, "_capture_graph_family", "token")
+                      if getattr(self, "_token_graph_dummy", False) else "token")
+            if (getattr(self.token_graph_config, "phase_routing", False)
+                    and not getattr(self, "_token_graph_dummy", False)):
+                family = classify_graph_family(
+                    num_scheduled_tokens_np[:num_reqs],
+                    self.input_batch.num_computed_tokens_cpu[:num_reqs],
+                    self.input_batch.num_prompt_tokens[:num_reqs],
+                )
+            if hasattr(self, "cudagraph_dispatcher"):
+                self.cudagraph_dispatcher.attention_family = family
+            result = super()._determine_batch_execution_and_padding(
+                num_tokens=num_tokens,
+                num_reqs=num_reqs,
+                num_scheduled_tokens_np=num_scheduled_tokens_np,
+                max_num_scheduled_tokens=max_num_scheduled_tokens,
+                use_cascade_attn=use_cascade_attn,
+                allow_microbatching=False,
+                force_eager=force_eager,
+                force_uniform_decode=False,
+                force_has_lora=force_has_lora,
+                force_num_active_loras=force_num_active_loras,
+                num_encoder_reqs=num_encoder_reqs,
+            )
+            self._phase_graph_family = family
+            self._native_graph_active = result[0] == CUDAGraphMode.FULL and family != "token"
+            self._token_graph_active = result[0] == CUDAGraphMode.FULL and family == "token"
+            return result
         is_all_decode = np.all(self.input_batch.num_computed_tokens_cpu[:num_reqs] > 0)
 
         if self.attn_state in (AscendAttentionState.ChunkedPrefill, AscendAttentionState.PrefillCacheHit):
@@ -195,7 +260,114 @@ class NPUModelRunner310(NPUModelRunner):
         # 310P must capture SpecDecoding + splitfuse for SpecDecoding uniform decode graphs.
         if self._spec_dummy_capture:
             self.attn_state = AscendAttentionState.SpecDecoding
-        return super()._build_attention_metadata(*args, **kwargs)
+        use_native_metadata = (getattr(self, "_native_graph_active", False)
+                               or getattr(self, "_native_graph_warmup", False))
+        use_token_metadata = self._token_graph_active or self._token_graph_warmup or use_native_metadata
+        if use_native_metadata:
+            self.attn_state = {
+                "prefill": AscendAttentionState.PrefillNoCache,
+                "decode": AscendAttentionState.DecodeOnly,
+            }[self._phase_graph_family]
+        if use_token_metadata:
+            # Host qLens and shared device metadata may still belong to the
+            # previous replay. Drain it before any builder reuses those buffers.
+            torch.npu.current_stream().synchronize()
+        result = super()._build_attention_metadata(*args, **kwargs)
+        if not use_token_metadata:
+            return result
+        metadata, _ = result
+        if not isinstance(metadata, dict) or len(self.kv_cache_config.kv_cache_groups) != 1:
+            raise ValueError("token_graph_310p requires a single dense KV cache group")
+        cache_spec = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec
+        if type(cache_spec) is not FullAttentionSpec or cache_spec.sliding_window is not None:
+            raise ValueError("token_graph_310p requires ordinary full-attention KV cache")
+        unique_metadata = {id(value): value for value in metadata.values()}
+        if len(unique_metadata) != 1:
+            raise ValueError("token_graph_310p requires one homogeneous attention metadata group")
+        num_reqs = kwargs["num_reqs"]
+        bucket = kwargs.get("num_tokens_padded") or kwargs["num_tokens"]
+        qsl = self.query_start_loc.cpu[: num_reqs + 1]
+        qlens = (qsl[1:] - qsl[:-1]).tolist()
+        contexts = self.optimistic_seq_lens_cpu[:num_reqs].tolist()
+        # 每轮覆盖，避免误用上一轮的信息。
+        self._token_graph_debug_requests = None
+        if logger.isEnabledFor(logging.DEBUG) and not self._token_graph_dummy:
+            requests = []
+
+            for i, q in enumerate(qlens):
+                computed = int(self.input_batch.num_computed_tokens_cpu[i])
+                prompt = int(self.input_batch.num_prompt_tokens[i])
+                q = int(q)
+
+                # 本轮实际覆盖的 prompt token 数。
+                prompt_part = min(q, max(prompt - computed, 0))
+
+                if prompt_part == q:
+                    phase = "prefill"
+                elif prompt_part == 0:
+                    phase = "decode"
+                else:
+                    phase = "mixed"
+
+                requests.append({
+                    "request_index": i,
+                    "request_id": self.input_batch.req_ids[i],
+                    "phase": phase,
+                    "scheduled_query_len": q,
+                    "num_computed_tokens_before": computed,
+                    "num_prompt_tokens": prompt,
+                    "prompt_tokens_this_step": prompt_part,
+                    "post_prompt_tokens_this_step": q - prompt_part,
+                    "context_len_after": int(contexts[i]),
+                    "query_range": [int(qsl[i]), int(qsl[i + 1])],
+                })
+
+            self._token_graph_debug_requests = requests
+        block_table = self.input_batch.block_table[0].get_device_tensor()
+        if use_native_metadata:
+            family = self._phase_graph_family
+            if self._token_graph_dummy:
+                # PA capture has one query per operator row even if the generic
+                # upstream dummy divided a large T among max_num_seqs requests.
+                if family == "decode":
+                    qlens = [1] * num_reqs
+                    contexts = [self.max_model_len] * num_reqs
+                else:
+                    contexts = qlens
+            if family not in self._native_graph_arenas:
+                self._native_graph_arenas[family] = NativeGraphArena(
+                    max(self.compilation_config.cudagraph_capture_sizes), self.max_num_reqs,
+                    block_table.shape[1], self.max_model_len, self.device, family,
+                )
+            state = self._native_graph_arenas[family].prepare(
+                bucket, qlens, contexts, block_table,
+                self.input_batch.block_table[0].slot_mapping.gpu,
+            )
+            if self._token_graph_dummy:
+                state.arena.slots[:bucket].fill_(-1)
+            for value in unique_metadata.values():
+                state.attach(value)
+            return result
+
+        if self._token_graph_arena is None:
+            self._token_graph_arena = TokenGraphArena(
+                max(self.compilation_config.cudagraph_capture_sizes),
+                self.max_num_reqs,
+                block_table.shape[1],
+                self.max_model_len,
+                self.device,
+                self.token_graph_config,
+            )
+        state = self._token_graph_arena.prepare(
+            bucket, qlens, contexts, block_table,
+            self.input_batch.block_table[0].slot_mapping.gpu,
+        )
+        if self._token_graph_dummy:
+            # Profiling/capture must not write uninitialized or duplicate slots.
+            self._token_graph_arena.slots[:bucket].fill_(-1)
+        for value in unique_metadata.values():
+            state.attach(value)
+        return result
 
     def _pad_query_start_loc_for_fia(
         self,
@@ -205,7 +377,17 @@ class NPUModelRunner310(NPUModelRunner):
         num_reqs: int,
         cudagraph_runtime_mode: CUDAGraphMode | None = None,
         batch_desc_num_reqs: int | None = None,
+        *,
+        defer_upload: bool = False,
     ) -> int:
+        if self.token_graph_config.enabled and (
+            cudagraph_runtime_mode == CUDAGraphMode.FULL or self._token_graph_warmup
+            or getattr(self, "_native_graph_warmup", False)
+        ):
+            # Keep scheduler metadata real. The token arena owns dummy requests
+            # and fixed-capacity padding, including max_num_seqs + 1 cases.
+            copy_snapshot_to_gpu(query_start_loc)
+            return num_reqs
         # Keep this aligned with the dispatcher because batch_desc.num_reqs is
         # generated by dispatcher._create_padded_batch_descriptor().
         # For 310P ngram we intentionally set dispatcher q_len=1, while runner's
@@ -608,6 +790,14 @@ class NPUModelRunner310(NPUModelRunner):
             total_num_scheduled_tokens,
         )
 
+    def _warmup_and_capture(self, desc, cudagraph_runtime_mode, **kwargs):
+        previous = self._capture_graph_family
+        self._capture_graph_family = getattr(desc, "attention_family", "token")
+        try:
+            return super()._warmup_and_capture(desc, cudagraph_runtime_mode, **kwargs)
+        finally:
+            self._capture_graph_family = previous
+
     @torch.inference_mode()
     def _dummy_run(
         self,
@@ -635,6 +825,19 @@ class NPUModelRunner310(NPUModelRunner):
         )
         with temporary_context:
             self._spec_dummy_capture = is_spec_graph_capture
+            self._token_graph_dummy = True
+            # Eager warmup must use the same multi-query operator as capture.
+            # Otherwise the parent labels a nonuniform dummy batch DecodeOnly
+            # and sends it to single-query PA before capture even begins.
+            self._token_graph_warmup = (
+                self.token_graph_config.enabled and force_attention and not is_profile
+                and num_tokens in self.compilation_config.cudagraph_capture_sizes
+                and self._capture_graph_family == "token"
+            )
+            self._native_graph_warmup = (
+                self.token_graph_config.enabled and force_attention and not is_profile
+                and self._capture_graph_family != "token"
+            )
             try:
                 return super()._dummy_run(
                     num_tokens=num_tokens,
@@ -653,6 +856,10 @@ class NPUModelRunner310(NPUModelRunner):
                 )
             finally:
                 self._spec_dummy_capture = False
+                self._token_graph_dummy = False
+                self._token_graph_warmup = False
+                self._native_graph_warmup = False
+                self._native_graph_active = False
 
     def _model_forward(
         self,
@@ -678,6 +885,47 @@ class NPUModelRunner310(NPUModelRunner):
             **model_kwargs,
         }
         run_model = partial(self.model, **model_inputs)
+        if (self.token_graph_config.enabled
+                and forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+                and getattr(getattr(forward_context, "batch_descriptor", None), "attention_family", None) is not None):
+            # Startup captured this native family independently from token graphs.
+            # These direct 310P ops do not use mainline graph_task updates.
+            return run_model()
+        if self.token_graph_config.enabled and forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL:
+            if self._token_graph_arena is None:
+                raise RuntimeError("Token graph metadata was not prepared")
+            state = self._token_graph_arena.states[num_tokens_padded]
+            requests = getattr(self, "_token_graph_debug_requests", None)
+
+            if logger.isEnabledFor(logging.DEBUG) and requests is not None:
+                plan = state.plan
+                phases = {r["phase"] for r in requests}
+                batch_phase = next(iter(phases)) if len(phases) == 1 else "mixed"
+
+                record = {
+                    "event": "token_graph_dispatch",
+                    "bucket": plan.bucket,
+                    "actual_tokens": plan.actual_tokens,
+                    "actual_reqs": plan.actual_reqs,
+                    "batch_phase": batch_phase,
+                    "scheduled_query_lens": [
+                        r["scheduled_query_len"] for r in requests
+                    ],
+                    "requests": requests,
+                    "operator_query_lens": plan.query_lens,
+                    "operator_context_lens": plan.context_lens,
+                    "operator_query_start_loc": plan.query_start_loc,
+                    "operator_row_requests": plan.row_requests,
+                }
+                logger.debug(
+                    "[310P GRAPH INPUT] %s",
+                    json.dumps(record, ensure_ascii=False),
+                )
+            # First forward has no tasks yet. Later forwards update only the
+            # attention task groups, before replay, on the current stream.
+            state.update(torch_npu)
+            torch.npu.current_stream().synchronize()
+            return run_model()
         update_before_replay = (
             self.speculative_config is not None
             and not self.enable_enpu
@@ -714,8 +962,7 @@ class NPUModelRunner310(NPUModelRunner):
         attention_backends,
         kv_cache_groups,
     ) -> None:
-        # 910B does not need this branch because runner/dispatcher query_len are
-        # naturally consistent there. 310P ngram needs temporary alignment.
+        # Resolve 310P token buckets independently of speculative query length.
         with self.temporary_modify_uniform_decode_query_len():
             super()._check_and_update_cudagraph_mode(attention_backends, kv_cache_groups)
 
@@ -853,8 +1100,6 @@ class NPUModelRunner310(NPUModelRunner):
         assert layer_names == set(kv_cache.keys()), "Some layers are not correctly initialized"
         return kv_cache
 
-    # Override this function because of tensor.copy_(other) accuracy issue.
-    # TODO: This override will be removed after tensor.copy_(other) accuracy issue is resolved.
     def _prepare_input_ids(
         self,
         scheduler_output: SchedulerOutput,
@@ -912,10 +1157,11 @@ class NPUModelRunner310(NPUModelRunner):
         if num_common_tokens == 0:
             return
         if indices_match and max_flattened_index == (num_common_tokens - 1):
-            # NOTE: Override the copy_ function here
-            indices = torch.arange(num_common_tokens, device=self.input_ids.gpu.device)
+            # Avoid the IndexPut path and the earlier copy_ accuracy issue on 310P.
+            input_ids = self.input_ids.gpu
+            indices = torch.arange(num_common_tokens, device=input_ids.device)
             source = self.input_batch.prev_sampled_token_ids[:num_common_tokens, 0]
-            self.input_ids.gpu.index_copy_(0, indices, source)
+            input_ids.scatter_(0, indices, source.to(dtype=input_ids.dtype))
             if self.enable_prompt_embeds:
                 self.is_token_ids.gpu[:num_common_tokens] = True
             return

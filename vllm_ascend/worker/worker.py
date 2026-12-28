@@ -74,6 +74,13 @@ from vllm_ascend.utils import (
 )
 from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
 
+# Install after the runner definition to avoid patch-package circular imports.
+if vllm_version_is("0.23.0"):
+    import vllm_ascend.patch.worker.patch_external_draft_mtp  # noqa: F401
+    from vllm_ascend.patch.worker.patch_full_graph_spec_buckets import install_full_graph_spec_buckets
+
+    install_full_graph_spec_buckets(NPUModelRunner)
+
 torch._dynamo.trace_rules.clear_lru_cache()  # noqa: E402
 from torch._dynamo.variables import TorchInGraphFunctionVariable  # noqa: E402
 from vllm.utils.torch_utils import set_random_seed  # noqa: E402
@@ -511,7 +518,15 @@ class NPUWorker(WorkerBase):
         num_ubatches = 1
         init_workspace_manager(self.device, num_ubatches)
         # Init ModelRunner here, so that we have access to self.device.
-        if self.use_v2_model_runner:
+        from vllm_ascend.attention.token_graph_910b import enabled as pa_token_graph_enabled
+
+        if pa_token_graph_enabled(self.vllm_config):
+            if self.use_v2_model_runner:
+                raise ValueError("token_graph_910b requires model runner V1")
+            from vllm_ascend.worker.token_graph_910b import TokenGraphRunner910B
+
+            self.model_runner = TokenGraphRunner910B(self.vllm_config, self.device)
+        elif self.use_v2_model_runner:
             logger.warning("npu model runner v2 is in developing, some features doesn't work for now.")
             from vllm_ascend.worker.v2.model_runner import NPUModelRunner as NPUModelRunnerV2
 
@@ -644,6 +659,11 @@ class NPUWorker(WorkerBase):
         if self.profiler is not None:
             self.profiler.step()
 
+        # A deployment runner may read this extension directly, but upstream
+        # v0.23 scheduler outputs have no fixed-prefix copy tasks.
+        if not hasattr(scheduler_output, "fixed_prefix_copies"):
+            scheduler_output.fixed_prefix_copies = []  # type: ignore[attr-defined]
+
         output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
             return output
@@ -690,6 +710,13 @@ class NPUWorker(WorkerBase):
 
         with context, set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model()
+
+        extension = self.vllm_config.parallel_config.worker_extension_cls
+        is_qwen3_ctc = isinstance(extension, str) and extension.rpartition(".")[0].rpartition(".")[2] == "qwen3_asr_ctc"
+        if is_qwen3_ctc or callable(getattr(self, "rag_prepare_audio", None)):
+            from vllm_ascend.worker.qwen3_audio_encoder_graph import install_qwen3_audio_ctc_compat
+
+            install_qwen3_audio_ctc_compat(self.model_runner)
 
         if self.vllm_config.weight_transfer_config is not None:
             from vllm.distributed.weight_transfer.factory import (
@@ -1044,3 +1071,9 @@ def parse_text_output(output) -> None:
             if line.split(":")[-1].strip() != "OK":
                 raise RuntimeError("NPU card health status is not OK")
     return
+
+# Account for optional auxiliary graph pools after the worker class is defined.
+if vllm_version_is("0.23.0"):
+    from vllm_ascend.patch.worker.patch_external_draft_mtp import install_worker_memory_hook
+
+    install_worker_memory_hook(NPUWorker)

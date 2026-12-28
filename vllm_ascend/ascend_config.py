@@ -23,6 +23,8 @@ from vllm.utils.math_utils import cdiv
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+QWEN3_ASR_ARCHITECTURES = ("Qwen3ASRForConditionalGeneration", "Qwen3ASRRealtimeGeneration")
+
 
 class AscendConfig:
     """

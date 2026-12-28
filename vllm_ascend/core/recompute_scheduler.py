@@ -49,7 +49,7 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.sample.rejection_sampler import PLACEHOLDER_TOKEN_ID
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.utils import ConstantList, record_function_or_nullcontext
-
+import json
 
 @dataclass
 class RecomputeSchedulerConfig(SchedulerConfig):
@@ -925,6 +925,29 @@ class RecomputeScheduler(Scheduler):
             if scheduled_spec_token_ids and generated_token_ids:
                 num_draft_tokens = len(scheduled_spec_token_ids)
                 num_accepted = len(generated_token_ids) - 1
+                # 此代码与上一行现有的 num_accepted 处于同一缩进层级。
+                if req_id.startswith(("stream_", "finish_")):
+                    invalid = (scheduler_output.num_invalid_spec_tokens or {}).get(req_id, 0)
+                    effective = num_draft_tokens - invalid
+                    if 0 <= num_accepted <= effective:
+                        event = {
+                            "request_id": req_id,
+                            "round_index": 0,  # 一次性 external proposer：该请求唯一验证轮
+                            "effective_draft_tokens": effective,
+                            "accepted_draft_tokens": num_accepted,
+                            "verifier_complete": True,
+                            "actual_effective_draft_tokens": effective,
+                        }
+
+                        if effective == 0:
+                            event["reason"] = "grammar_rejected_all"
+                        logger.info("ASR_VERIFY_STEP %s", json.dumps(event, separators=(",", ":")))
+                    else:
+                        # 保留原推理流程；不要把异常数据截断成貌似有效的接受数。
+                        logger.error(
+                            "ASR_VERIFY_INVARIANT request_id=%s effective=%s accepted=%s",
+                            req_id, effective, num_accepted,
+                        )
                 num_rejected = num_draft_tokens - num_accepted
                 # num_computed_tokens represents the number of tokens
                 # processed in the current step, considering scheduled

@@ -125,9 +125,14 @@ class AscendAttentionMetadataBuilder310(AscendAttentionMetadataBuilder):
 
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
         # ATB splitfuse qLensTensor must be host; filled here (outside graph forward).
+        query_lens_cpu = self._fill_query_lens_cpu(
+            num_reqs,
+            query_start_loc_cpu,
+        )
+
         set_query_lens_cpu(
             attn_metadata,
-            self._fill_query_lens_cpu(num_reqs, query_start_loc_cpu, is_drafting),
+            query_lens_cpu,
         )
 
         # Bind device-side views for in-place graph replay updates.

@@ -21,18 +21,10 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention  # type: ignore
 
+from vllm_ascend.worker.encoder_acl_graph import get_audio_attention_mask, masked_audio_attention
+
 MIN_PAD_SIZE: int = 64  # min_size to pad weight
 MAX_PAD_SIZE: int = 128  # max_size to pad weight
-
-# Use seq_lens CPU cache to avoid frequent d2h copy.
-# AscendMMEncoderAttention310 will copy the cu_seqlens from NPU to CPU in every
-# forward, since the op _npu_flash_attention_unpad() requires CPU cu_seqlens
-# (otherwise it will break down).
-# Thus, we use seq_lens_cpu_cache to cache this tensor, since it's shared
-# between all layers, but may change in different forward step. When the
-# current layer_index is 0, we update the cache, otherwise we directly use the
-# cache to avoid frequent diff and copy operations, which are costful.
-seq_lens_cpu_cache: torch.Tensor = None
 
 
 def is_approximate_calculation_supported() -> bool:
@@ -107,11 +99,6 @@ class AscendMMEncoderAttention310(MMEncoderAttention):
         kv_len = key.size(1)
         is_reshaped = query.dim() == 4
 
-        # Directly use seq_lens cpu cache to avoid d2h copy.
-        if cu_seqlens is None:
-            cu_seqlens = torch.arange(0, (bsz + 1) * q_len, step=q_len, dtype=torch.int32, device="cpu")
-        seq_lens_cpu = torch.diff(cu_seqlens).to("cpu")
-
         # q, k, v: [b, s, head, head_dim] -> [b * s, head, head_dim]
         q, k, v = self._reshape_qkv_to_3d(query, key, value, bsz, q_len, kv_len)
 
@@ -123,6 +110,32 @@ class AscendMMEncoderAttention310(MMEncoderAttention):
             k = F.pad(k, (0, pad_len), mode="constant", value=0)
             v = F.pad(v, (0, pad_len), mode="constant", value=0)
 
+        attention_mask = get_audio_attention_mask()
+        if attention_mask is not None:
+            if bsz != 1:
+                raise ValueError("Audio encoder graph attention requires packed self-attention")
+            context_layer = masked_audio_attention(q, k, v, attention_mask, self.scale_value)
+        else:
+            if sequence_lengths is not None:
+                seq_lens_cpu = sequence_lengths.to(device="cpu", dtype=torch.int32).contiguous()
+            elif cu_seqlens is not None:
+                seq_lens_cpu = torch.diff(cu_seqlens).to("cpu")
+            else:
+                seq_lens_cpu = torch.full((bsz,), q_len, dtype=torch.int32, device="cpu")
+            context_layer = self._forward_unpad_attention(q, k, v, seq_lens_cpu)
+
+        if self.enable_pad:
+            context_layer = context_layer[..., :origin_shape]
+
+        if is_reshaped:
+            context_layer = einops.rearrange(context_layer, "(b s) h d -> b s h d", b=bsz).contiguous()
+        else:
+            context_layer = einops.rearrange(context_layer, "(b s) h d -> b s (h d)", b=bsz).contiguous()
+        return context_layer
+
+    def _forward_unpad_attention(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, seq_lens_cpu: torch.Tensor
+    ) -> torch.Tensor:
         context_layer = torch.empty_like(q)
         # TODO: The current torch_npu version 2.10.0 does not support
         # _npu_flash_attention_unpad_v2. Once it is supported, drop the
@@ -151,11 +164,4 @@ class AscendMMEncoderAttention310(MMEncoderAttention):
                 out=context_layer,
             )
 
-        if self.enable_pad:
-            context_layer = context_layer[..., :origin_shape]
-
-        if is_reshaped:
-            context_layer = einops.rearrange(context_layer, "(b s) h d -> b s h d", b=bsz).contiguous()
-        else:
-            context_layer = einops.rearrange(context_layer, "(b s) h d -> b s (h d)", b=bsz).contiguous()
         return context_layer

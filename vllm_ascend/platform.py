@@ -33,7 +33,7 @@ os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from vllm_ascend.ascend_config import init_ascend_config
+from vllm_ascend.ascend_config import QWEN3_ASR_ARCHITECTURES, init_ascend_config
 
 # isort: off
 from vllm_ascend.utils import (
@@ -446,6 +446,30 @@ class NPUPlatform(Platform):
             "pipeline_parallel_size=1 and may combine data parallelism with MTP."
         )
 
+    @staticmethod
+    def _configure_qwen3_asr_audio_graph(vllm_config: VllmConfig) -> None:
+        if vllm_config.model_config.architecture not in QWEN3_ASR_ARCHITECTURES:
+            return
+
+        sizes = (vllm_config.additional_config or {}).get("audio_encoder_aclgraph_sizes")
+        if sizes is None:
+            return
+        if not isinstance(sizes, (list, tuple)) or any(type(size) is not int or size <= 0 for size in sizes):
+            raise ValueError("additional_config.audio_encoder_aclgraph_sizes must be an array of positive integers")
+
+        sizes = sorted(set(sizes))
+        compilation_config = vllm_config.compilation_config
+        legacy_sizes = compilation_config.encoder_cudagraph_token_budgets
+        if legacy_sizes and sorted(set(legacy_sizes)) != sizes:
+            raise ValueError(
+                f"additional_config.audio_encoder_aclgraph_sizes={sizes} conflicts with "
+                f"compilation_config.encoder_cudagraph_token_budgets={legacy_sizes}"
+            )
+
+        # The upstream runner uses this flag to create one Ascend encoder manager.
+        compilation_config.cudagraph_mm_encoder = bool(sizes)
+        compilation_config.encoder_cudagraph_token_budgets = sizes
+
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization
@@ -491,6 +515,7 @@ class NPUPlatform(Platform):
         model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
         cache_config = vllm_config.cache_config
+        cls._configure_qwen3_asr_audio_graph(vllm_config)
         ascend_compilation_config = ascend_config.ascend_compilation_config
         if ascend_compilation_config:
             vllm_config.additional_config.setdefault("ascend_compilation_config", {}).update(
