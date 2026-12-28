@@ -134,6 +134,7 @@ from vllm_ascend.spec_decode import get_spec_decode_method
 from vllm_ascend.spec_decode.dflash_proposer import AscendDflashProposer
 from vllm_ascend.spec_decode.draft_proposer import AscendDraftModelProposer
 from vllm_ascend.spec_decode.eagle_proposer import AscendEagleProposer
+from vllm_ascend.spec_decode.external_draft_proposer import AscendExternalDraftProposer
 from vllm_ascend.spec_decode.extract_hidden_states_proposer import (
     AscendExtractHiddenStatesProposer,
 )
@@ -168,6 +169,7 @@ from vllm_ascend.utils import (
     sparse_kv_cache_has_indexer,
     vllm_version_is,
 )
+from vllm_ascend.worker.asr_megakernel import ASRMegaKernel, ASRStep
 from vllm_ascend.worker.npu_input_batch import NPUInputBatch
 from vllm_ascend.worker.pcp_utils import PCPAsyncSpecDecodeRebuildResult, PCPManager
 from vllm_ascend.worker.utils import AscendKVBlockZeroer, copy_snapshot_to_gpu
@@ -577,7 +579,8 @@ class NPUModelRunner(GPUModelRunner):
             pin_memory=self.pin_memory,
         )
         # for cleancode , actually the three attrs is defined in gpu_model_runner
-        self.execute_model_state: ExecuteModelState | None = None
+        self.asr_megakernel: ASRMegaKernel | None = None
+        self.execute_model_state: ExecuteModelState | ASRStep | None = None
         # None in the first PP rank. The rest are set after load_model.
         self.intermediate_tensors: IntermediateTensors | None = None
         self.reorder_batch_threshold: int | None = None
@@ -618,7 +621,8 @@ class NPUModelRunner(GPUModelRunner):
     def _set_up_drafter(self):
         # Set up speculative decoding.
         self.drafter: (
-            AscendNgramProposer
+            AscendExternalDraftProposer
+            | AscendNgramProposer
             | AscendNgramProposerNPU
             | AscendEagleProposer
             | AscendStep3p5MTPProposer
@@ -1678,6 +1682,9 @@ class NPUModelRunner(GPUModelRunner):
         if not self.drafter:
             # Speculative decoding is not enabled.
             draft_token_ids = None
+        elif isinstance(self.drafter, AscendExternalDraftProposer):
+            assert isinstance(valid_sampled_token_ids, list)
+            draft_token_ids = self.drafter.propose(valid_sampled_token_ids)
         elif isinstance(self.drafter, AscendNgramProposer):
             if vllm_version_is("0.23.0"):
                 draft_token_ids = self.drafter.propose(valid_sampled_token_ids)
@@ -2088,6 +2095,13 @@ class NPUModelRunner(GPUModelRunner):
                     if not has_kv_transfer_group():
                         return EMPTY_MODEL_RUNNER_OUTPUT
                     return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+                if self.asr_megakernel is not None and deferred_state_corrections_fn is None:
+                    step = self.asr_megakernel.try_step(self, scheduler_output, tokens)
+                    if step is not None:
+                        if not self.use_async_scheduling:
+                            return step.finish(self)
+                        self.execute_model_state = step
+                        return None
                 num_scheduled_tokens_np = np.array(tokens, dtype=np.int32)
                 max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
                 (
@@ -2404,6 +2418,10 @@ class NPUModelRunner(GPUModelRunner):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors:
+        if isinstance(self.execute_model_state, ASRStep):
+            step = self.execute_model_state
+            self.execute_model_state = None
+            return step.finish(self)
         kv_connector_output = self.kv_connector_output
         self.kv_connector_output = None
         pp = get_pp_group()
@@ -3790,6 +3808,7 @@ class NPUModelRunner(GPUModelRunner):
 
             if self.lora_config:
                 self.model = self.load_lora_model(self.model, self.vllm_config, self.device)
+            self.asr_megakernel = ASRMegaKernel.create(self)
         self.model_memory_usage = m.consumed_memory
         logger.info("Loading model weights took %.4f GB", m.consumed_memory / float(2**30))
 
@@ -3949,6 +3968,8 @@ class NPUModelRunner(GPUModelRunner):
 
             num_attn_module = 2 if self.model_config.hf_text_config.model_type == "longcat_flash" else 1
             bind_kv_cache(kv_caches, self.compilation_config.static_forward_context, self.kv_caches, num_attn_module)
+            if self.asr_megakernel is not None:
+                self.asr_megakernel.bind_cache(self.kv_caches)
 
         if self.enable_hamming_sparse is True:
             from vllm_ascend.worker.kvcomp_utils import init_and_bind_hashk_cache

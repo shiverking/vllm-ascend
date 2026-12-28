@@ -202,3 +202,37 @@ if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
 else()
   install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 endif()
+
+if(SOC_VERSION MATCHES "^ascend910(_93|b)")
+    # Compile the host adapter with the same ABI as torch. Use bisheng for
+    # the final link so the MIX device image and its host stub stay together.
+    set(asr_dir "${CMAKE_CURRENT_SOURCE_DIR}/csrc/qwen3_asr")
+    file(GLOB asr_headers CONFIGURE_DEPENDS "${asr_dir}/*.h")
+    function(build_qwen3_asr suffix)
+        set(asr_library "${CMAKE_CURRENT_BINARY_DIR}/libqwen3_asr${suffix}.so")
+        set(submit qwen3_asr_submit${suffix})
+        set(flags)
+        if(suffix STREQUAL "_fp16")
+            list(APPEND flags -DQWEN3_ASR_FP16=1)
+        endif()
+        add_library(${submit} OBJECT "${asr_dir}/submit.cpp")
+        set_target_properties(${submit} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        target_link_libraries(${submit} PRIVATE ${TORCH_LIBRARIES})
+        target_compile_options(${submit} PRIVATE ${flags})
+        add_custom_command(
+            OUTPUT "${asr_library}"
+            COMMAND "${ASCEND_HOME_PATH}/bin/bisheng" -O3 -std=c++17 -fPIC -shared ${flags}
+                    -x asc --npu-arch=dav-2201 "${asr_dir}/megakernel.asc"
+                    -x none $<TARGET_OBJECTS:${submit}>
+                    "-L${TORCH_NPU_PATH}/lib" "-L${TORCH_INSTALL_PREFIX}/lib" "-L${ASCEND_HOME_PATH}/lib64"
+                    -ltorch_npu -ltorch_cpu -lc10 -lascendcl -o "${asr_library}"
+            DEPENDS ${submit} $<TARGET_OBJECTS:${submit}> "${asr_dir}/megakernel.asc" ${asr_headers}
+            VERBATIM
+        )
+        add_custom_target(qwen3_asr_megakernel${suffix} DEPENDS "${asr_library}")
+        add_dependencies(vllm_ascend_C qwen3_asr_megakernel${suffix})
+        install(FILES "${asr_library}" DESTINATION "${VLLM_ASCEND_INSTALL_PATH}")
+    endfunction()
+    build_qwen3_asr("")
+    build_qwen3_asr("_fp16")
+endif()

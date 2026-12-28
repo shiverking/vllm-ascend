@@ -18,20 +18,30 @@
 #
 
 
-from vllm_ascend.spec_decode.dflash_proposer import AscendDflashProposer
-from vllm_ascend.spec_decode.draft_proposer import AscendDraftModelProposer
-from vllm_ascend.spec_decode.eagle_proposer import AscendEagleProposer
-from vllm_ascend.spec_decode.extract_hidden_states_proposer import (
-    AscendExtractHiddenStatesProposer,
-)
-from vllm_ascend.spec_decode.medusa_proposer import AscendMedusaProposer
-from vllm_ascend.spec_decode.ngram_proposer import AscendNgramProposer
-from vllm_ascend.spec_decode.ngram_proposer_npu import AscendNgramProposerNPU
-from vllm_ascend.spec_decode.step3p5 import AscendStep3p5MTPProposer
-from vllm_ascend.spec_decode.suffix_proposer import AscendSuffixDecodingProposer
-
-
 def get_spec_decode_method(method, vllm_config, device, runner):
+    # vLLM can import the external proposer during configuration, before
+    # the NPU attention backend and its operator registry are initialized.
+    if (
+        method == "custom_class"
+        and vllm_config.speculative_config.model
+        == "vllm_ascend.spec_decode.external_draft_proposer.AscendExternalDraftProposer"
+    ):
+        from vllm_ascend.spec_decode.external_draft_proposer import AscendExternalDraftProposer
+
+        return AscendExternalDraftProposer(vllm_config, runner)
+
+    from vllm_ascend.spec_decode.dflash_proposer import AscendDflashProposer
+    from vllm_ascend.spec_decode.draft_proposer import AscendDraftModelProposer
+    from vllm_ascend.spec_decode.eagle_proposer import AscendEagleProposer
+    from vllm_ascend.spec_decode.extract_hidden_states_proposer import (
+        AscendExtractHiddenStatesProposer,
+    )
+    from vllm_ascend.spec_decode.medusa_proposer import AscendMedusaProposer
+    from vllm_ascend.spec_decode.ngram_proposer import AscendNgramProposer
+    from vllm_ascend.spec_decode.ngram_proposer_npu import AscendNgramProposerNPU
+    from vllm_ascend.spec_decode.step3p5 import AscendStep3p5MTPProposer
+    from vllm_ascend.spec_decode.suffix_proposer import AscendSuffixDecodingProposer
+
     if method == "ngram":
         return AscendNgramProposer(vllm_config, runner)
     elif method == "ngram_gpu":

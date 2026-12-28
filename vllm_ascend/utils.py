@@ -835,7 +835,10 @@ def _init_ascend_device_type():
     global _ascend_device_type
     from vllm_ascend import _build_info  # type: ignore
 
-    device_type = getattr(_build_info, "__device_type__", None)
+    # Plugin discovery must not initialize the NPU before workers are spawned.
+    # A2 and A3 share the same platform hooks. Resolve the exact SoC in the worker.
+    supported = getattr(_build_info, "__device_types__", ())
+    device_type = supported[0] if supported else getattr(_build_info, "__device_type__", None)
     if device_type is None:
         soc_version = getattr(_build_info, "__soc_version__", "ASCEND910B1").upper()
         device_type = "_310P" if "310P" in soc_version else "A2"
@@ -844,6 +847,8 @@ def _init_ascend_device_type():
 
 def check_ascend_device_type():
     global _ascend_device_type
+    from vllm_ascend import _build_info
+
     if _ascend_device_type is None:
         _init_ascend_device_type()
 
@@ -858,6 +863,13 @@ def check_ascend_device_type():
         cur_device_type = AscendDeviceType.A5
     else:
         raise RuntimeError(f"Can not support soc_version: {soc_version}.")
+
+    supported = getattr(_build_info, "__device_types__", ())
+    if supported:
+        if cur_device_type.name not in supported:
+            raise RuntimeError(f"Current device type: {cur_device_type} is not supported by this build: {supported}.")
+        _ascend_device_type = cur_device_type
+        return
 
     assert _ascend_device_type == cur_device_type, (
         f"Current device type: {cur_device_type} does not match the installed version's device type: "
@@ -1382,6 +1394,11 @@ def refresh_block_size(vllm_config):
 
     if not scheduler_config or not model_config:
         return
+
+    # Ascend attention and ASR share 128-token KV pages, including when both
+    # prefix caching and chunked prefill are disabled for streaming.
+    if model_config.hf_config.model_type == "qwen3_asr" and not cache_config.user_specified_block_size:
+        cache_config.block_size = 128
 
     if model_config.hf_config.model_type == "deepseek_v4":
         if cache_config.block_size is None:
