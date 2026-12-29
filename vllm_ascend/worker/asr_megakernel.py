@@ -138,6 +138,8 @@ class ASRStep(NamedTuple):
     scheduled: "SchedulerOutput"
     sampled: torch.Tensor
     last_hidden: torch.Tensor
+    mtp_order: list[int] | None = None
+    mtp_heads: list[list[int]] | None = None
 
     def finish(self, runner: "NPUModelRunner"):
         # A verified decode row can emit a matching prefix and one target token.
@@ -151,7 +153,10 @@ class ASRStep(NamedTuple):
             None,
         )
         if isinstance(runner.drafter, AscendExternalDraftProposer):
-            runner._draft_token_ids = runner.drafter.propose(ids)
+            if self.mtp_heads is not None:
+                runner._draft_token_ids = runner.asr_megakernel.mtp.propose(runner, ids, self.mtp_order, self.mtp_heads)
+            else:
+                runner._draft_token_ids = runner.drafter.propose(ids)
             runner._copy_draft_token_ids_to_cpu(self.scheduled)
         output = ModelRunnerOutput(req_ids=req_ids, req_id_to_index=indices, sampled_token_ids=ids)
         runner._finalize_dump_data()
@@ -175,6 +180,17 @@ class ASRMegaKernel:
     @classmethod
     @torch.no_grad()
     def create(cls, runner: "NPUModelRunner"):
+        kernel = cls._try_create(runner)
+        if type(runner.model).__name__ == "Qwen3ASRForConditionalGeneration" and envs.VLLM_ASCEND_ASR_MTP_PATH:
+            if kernel is None or not isinstance(runner.drafter, AscendExternalDraftProposer):
+                raise RuntimeError("Fused MTP5 requested but the Qwen3-ASR MegaKernel or draft transport is unavailable")
+            from vllm_ascend.worker.asr_mtp import ASRMTP
+
+            kernel.mtp = ASRMTP(runner, kernel.weights, _pack)
+        return kernel
+
+    @classmethod
+    def _try_create(cls, runner: "NPUModelRunner"):
         model = runner.model
         if type(model).__name__ != "Qwen3ASRForConditionalGeneration" or not envs.VLLM_ASCEND_ENABLE_ASR_MEGAKERNEL:
             return None
@@ -235,6 +251,7 @@ class ASRMegaKernel:
     def __init__(self, model, dtype, op):
         self.dtype = dtype
         self.run = op
+        self.mtp = None
         self.weights = _pack_weights(model)
         self.device = self.weights[0].device
         self.max_position = self.weights[4].size(0)
@@ -271,6 +288,9 @@ class ASRMegaKernel:
     def try_step(self, runner: "NPUModelRunner", scheduled: "SchedulerOutput", counts: list[int]) -> ASRStep | None:
         batch = runner.input_batch
         n = len(counts)
+        mtp = self.mtp
+        if mtp is not None:
+            mtp.prune(runner.requests)
         if not (1 <= n <= MAX_BATCH) or self.cache_ptrs is None or runner.num_prompt_logprobs:
             return None
         table = batch.block_table[0]
@@ -347,7 +367,7 @@ class ASRMegaKernel:
                     token = int(batch.token_ids_cpu[i, pos])
                     if not 0 <= token < VOCAB:
                         return None
-                if drafts:
+                if drafts or mtp is not None:
                     decode_order.append(i)
                 decodes.append((i, pos, token))
                 for j, guess in enumerate(suffix, 1):
@@ -357,6 +377,9 @@ class ASRMegaKernel:
                 # standard path. Both paths read and update the same KV pages.
                 return None
 
+        # Long contexts retain the target-only MegaKernel and native rollback.
+        if mtp is not None and (max_len > mtp.max_context or prev is not None):
+            mtp = None
         stride = (max_len + self.page_size - 1) // self.page_size
         pages = table.get_numpy_array()[:n, :stride]
         if pages.shape != (n, stride):
@@ -370,14 +393,14 @@ class ASRMegaKernel:
         verify = rows > n
         # Each suffix position needs a separate causal query against the
         # same paged KV. Keep the common one-position metadata compact.
-        blocks = header + (3 * rows if verify else 0)
+        blocks = header + (mtp.extra_size(n) if mtp is not None else 3 * rows if verify else 0)
         ids_offset = blocks + n * stride
-        host = torch.empty(
-            ids_offset + sum(len(p[1]) for p in prompts), dtype=torch.int32, device="cpu", pin_memory=True
-        )
+        # The MTP history includes prompt IDs, so no second copy is needed.
+        host_size = ids_offset if mtp is not None else ids_offset + sum(len(p[1]) for p in prompts)
+        host = torch.empty(host_size, dtype=torch.int32, device="cpu", pin_memory=True)
         data = host.numpy()
         meta = data[: META_ROWS * MAX_BATCH].reshape(META_ROWS, MAX_BATCH)
-        packed = data[header:blocks].reshape(3, rows) if verify else meta[5:]
+        packed = data[header:blocks].reshape(3, rows) if verify and mtp is None else meta[5:]
         data[blocks:ids_offset].reshape(n, stride)[:] = pages
         mel_batch = audio = None
         new_embeddings = {}
@@ -407,16 +430,21 @@ class ASRMegaKernel:
             for row, (i, ids, start, count, key) in enumerate(prompts):
                 meta[:3, row] = len(ids), start, count
                 packed[0, row], ptrs[row] = i, audio_ptrs[key]
-                data[offset : offset + len(ids)] = ids
-                offset += len(ids)
-        for row, values in enumerate(decodes, fresh):
-            packed[:, row] = values
+                if mtp is None:
+                    data[offset : offset + len(ids)] = ids
+                    offset += len(ids)
+        if mtp is not None:
+            order = [p[0] for p in prompts] + decode_order
+            mtp.prepare(data[header:blocks], batch, order, fresh, counts, decodes)
+        else:
+            for row, values in enumerate(decodes, fresh):
+                packed[:, row] = values
         inputs = host.to(self.device, non_blocking=True)
         if prev is not None:
             prev = prev.to(torch.int32).contiguous()
-        output = inputs.new_empty((rows + 7) & ~7)
+        output = inputs.new_empty(mtp.output_size if mtp is not None else (rows + 7) & ~7)
         self.run(
-            self.weights,
+            mtp.weights if mtp is not None else self.weights,
             self.workspace,
             mel_batch,
             audio,
@@ -439,6 +467,13 @@ class ASRMegaKernel:
         if new_embeddings:
             runner.encoder_cache.update(new_embeddings)
         hidden = self.workspace[40 * MIB : 40 * MIB + n * HIDDEN].view(n, HIDDEN)
+        if mtp is not None:
+            target, heads = mtp.unpack(output, rows, n)
+            sampled = self._verify(runner, drafts, target, order)
+            if verify and self.first_verification:
+                self.first_verification = False
+                logger.info("Qwen3-ASR MegaKernel verified %d speculative candidates with MTP5", rows - n)
+            return ASRStep(scheduled, sampled, hidden, order, heads)
         if not verify:
             return ASRStep(scheduled, output[:n].view(n, 1), hidden)
         # The kernel returns packed target argmaxes in a single transfer.

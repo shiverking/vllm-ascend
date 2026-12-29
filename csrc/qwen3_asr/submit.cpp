@@ -18,9 +18,11 @@ void asr_step(at::TensorList weights, const at::Tensor &workspace, const std::op
               const at::Tensor &layers, const at::Tensor &out, int64_t fresh, int64_t batch,
               int64_t rows, int64_t pageSize, int64_t stride)
 {
-    TORCH_CHECK(weights.size() == 8 && batch > 0 && batch <= 80 && fresh >= 0 && fresh <= batch);
-    TORCH_CHECK(rows >= batch && rows <= batch + (batch - fresh) * 15);
-    const int64_t extra = rows > batch ? 3 * rows : 0;
+    const bool mtp = weights.size() == 12;
+    TORCH_CHECK((weights.size() == 8 || mtp) && batch > 0 && batch <= asr_layout::requests &&
+                fresh >= 0 && fresh <= batch);
+    TORCH_CHECK(rows >= batch && rows <= batch + (mtp ? batch : batch - fresh) * asr_layout::rollback);
+    const int64_t extra = mtp ? asr_layout::ids + batch * asr_layout::context : (rows > batch ? 3 * rows : 0);
     TORCH_CHECK(pageSize > 0 && pageSize % 16 == 0 && stride > 0 &&
                 meta.numel() >= (fresh ? 800 : 640) + extra + batch * stride);
     TORCH_CHECK(meta.is_contiguous() && layers.is_contiguous() && out.is_contiguous());
@@ -33,11 +35,18 @@ void asr_step(at::TensorList weights, const at::Tensor &workspace, const std::op
     TORCH_CHECK(meta.device() == device && layers.device() == device && out.device() == device);
     TORCH_CHECK(!mel || (mel->device() == device && audio->device() == device));
     TORCH_CHECK(!prev || (prev->device() == device && prev->is_contiguous()));
+    if (mtp) {
+        TORCH_CHECK(out.numel() >= asr_layout::outputSize);
+        TORCH_CHECK(weights[8].numel() == asr_layout::heads * 56 * 1024 * 1024 &&
+                    weights[9].numel() == asr_layout::heads * 10496);
+        TORCH_CHECK(weights[11].numel() > 0 && weights[11].numel() <= 151936 &&
+                    weights[11].numel() % 128 == 0 && weights[10].numel() == weights[11].numel() * 2048);
+    }
     auto stream = c10_npu::getCurrentNPUStream().stream(false);
     Qwen3ASRLaunch args{};
     for (size_t i = 0; i < weights.size(); ++i) {
         TORCH_CHECK(weights[i].device() == device && weights[i].is_contiguous() &&
-                    weights[i].scalar_type() == (i == 7 ? at::kFloat : kStorage),
+                    weights[i].scalar_type() == (i == 7 ? at::kFloat : (i == 11 ? at::kInt : kStorage)),
                     "Invalid ASR packed weight ", i, " for ", QWEN_ASR_OP);
         args.weights[i] = weights[i].data_ptr();
     }

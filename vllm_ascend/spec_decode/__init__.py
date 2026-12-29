@@ -21,14 +21,19 @@
 def get_spec_decode_method(method, vllm_config, device, runner):
     # vLLM can import the external proposer during configuration, before
     # the NPU attention backend and its operator registry are initialized.
-    if (
-        method == "custom_class"
-        and vllm_config.speculative_config.model
-        == "vllm_ascend.spec_decode.external_draft_proposer.AscendExternalDraftProposer"
-    ):
-        from vllm_ascend.spec_decode.external_draft_proposer import AscendExternalDraftProposer
+    if method == "custom_class":
+        from vllm_ascend.spec_decode.external_draft_proposer import (
+            EXTERNAL_PROPOSER,
+            MTP5_PROPOSER,
+            AscendExternalDraftProposer,
+            AscendMTP5Proposer,
+        )
 
-        return AscendExternalDraftProposer(vllm_config, runner)
+        proposer = vllm_config.speculative_config.model
+        if proposer == EXTERNAL_PROPOSER:
+            return AscendExternalDraftProposer(vllm_config, runner)
+        if proposer == MTP5_PROPOSER:
+            return AscendMTP5Proposer(vllm_config, runner)
 
     from vllm_ascend.spec_decode.dflash_proposer import AscendDflashProposer
     from vllm_ascend.spec_decode.draft_proposer import AscendDraftModelProposer

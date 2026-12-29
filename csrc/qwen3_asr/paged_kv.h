@@ -12,7 +12,7 @@ struct PagedKV {
     int pageSize;
 
     __aicore__ inline Ptr row(Ptr base, int h, int token) const {
-        int64_t slot = static_cast<int64_t>(blocks[token / pageSize]) * pageSize + token % pageSize;
+        int64_t slot = !blocks ? token : static_cast<int64_t>(blocks[token / pageSize]) * pageSize + token % pageSize;
         return base + (slot * 8 + h) * 128;
     }
 
@@ -48,7 +48,14 @@ struct PageTable {
     int stride;
     int pageSize;
 
+    // A draft block uses one temporary contiguous K/V pair per prompt.
+    Ptr scratch = nullptr;
+
     __aicore__ inline PagedKV at(int layer, int packedRow) const {
+        if (scratch) {
+            Ptr k = scratch + packedRow * 256 * 2048;
+            return {k, k + 256 * 1024, nullptr, 256};
+        }
         return {reinterpret_cast<Ptr>(layers[2 * layer]), reinterpret_cast<Ptr>(layers[2 * layer + 1]),
                 blocks + order[packedRow] * stride, pageSize};
     }

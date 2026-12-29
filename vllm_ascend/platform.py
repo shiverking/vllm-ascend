@@ -33,6 +33,7 @@ os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from vllm_ascend import envs as ascend_envs
 from vllm_ascend.ascend_config import QWEN3_ASR_ARCHITECTURES, init_ascend_config
 
 # isort: off
@@ -244,9 +245,40 @@ class NPUPlatform(Platform):
     def get_device_capability(cls, device_id: int = 0):
         return None
 
+    @staticmethod
+    def _configure_asr_mtp5(vllm_config: VllmConfig) -> None:
+        """Keep native rollback when configured, otherwise request five neural draft slots."""
+        path = ascend_envs.VLLM_ASCEND_ASR_MTP_PATH
+        if not path or getattr(vllm_config.model_config, "architecture", None) != "Qwen3ASRForConditionalGeneration":
+            return
+        from vllm.config.speculative import SpeculativeConfig
+        from vllm_ascend.spec_decode.external_draft_proposer import EXTERNAL_PROPOSER, MTP5_PROPOSER
+
+        if "asr_mtp" in (vllm_config.additional_config or {}):
+            raise ValueError("Choose either fused VLLM_ASCEND_ASR_MTP_PATH or additional_config.asr_mtp")
+        if not ascend_envs.VLLM_ASCEND_ENABLE_ASR_MEGAKERNEL or vllm_config.scheduler_config.async_scheduling:
+            raise ValueError("Fused Qwen3-ASR MTP5 requires MegaKernel and async_scheduling=False")
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Missing Qwen3-ASR MTP5 checkpoint: {path}")
+        spec = vllm_config.speculative_config
+        if spec is None:
+            vllm_config.speculative_config = SpeculativeConfig(
+                method="custom_class",
+                model=MTP5_PROPOSER,
+                num_speculative_tokens=5,
+                target_model_config=vllm_config.model_config,
+                target_parallel_config=vllm_config.parallel_config,
+            )
+        elif spec.method != "custom_class" or spec.model not in (EXTERNAL_PROPOSER, MTP5_PROPOSER):
+            raise ValueError("Fused MTP5 supports only the native ASR rollback proposer or no external drafter")
+        elif not 5 <= spec.num_speculative_tokens <= 15:
+            raise ValueError("Qwen3-ASR MTP5 requires 5 to 15 speculative slots")
+
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
+
+        cls._configure_asr_mtp5(vllm_config)
 
         # Set sp_min_token_num=1 when enable_sp and not set.
         pass_config = vllm_config.compilation_config.pass_config

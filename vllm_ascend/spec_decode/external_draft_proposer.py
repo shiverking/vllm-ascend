@@ -16,6 +16,10 @@ EXTERNAL_DRAFT_FIRST_MISMATCH_NGRAM_KEY = "ascend_external_draft_ngram_after_fir
 EXTERNAL_DRAFT_FIRST_MISMATCH_NGRAM_ATTR = "_external_draft_first_mismatch_ngram"
 
 
+EXTERNAL_PROPOSER = f"{__name__}.AscendExternalDraftProposer"
+MTP5_PROPOSER = f"{__name__}.AscendMTP5Proposer"
+
+
 class AscendExternalDraftProposer:
     """Use the unstable tail exactly once, after sampling the first token.
 
@@ -24,6 +28,8 @@ class AscendExternalDraftProposer:
     prefills and reused slots cannot replay another utterance's suffix.
     """
 
+    rollback = True
+
     def __init__(self, vllm_config, runner=None):
         # vLLM constructs the class before the NPU runner binds the actual batch.
         self.runner = runner
@@ -31,7 +37,8 @@ class AscendExternalDraftProposer:
         if runner is not None:
             if runner.use_async_scheduling:
                 raise ValueError("ASR rollback requires async_scheduling=False")
-            logger.info("Qwen3-ASR rollback enabled: external draft, max %d tokens", self.width)
+            if self.rollback:
+                logger.info("Qwen3-ASR rollback enabled: external draft, max %d tokens", self.width)
 
     def load_model(self, *args, **kwargs):
         pass
@@ -121,3 +128,14 @@ class AscendExternalDraftProposer:
             return []
         last_proposals[req_id] = (strategy, proposal)
         return list(proposal)
+
+
+class AscendMTP5Proposer(AscendExternalDraftProposer):
+    """MTP-only transport. Ignore rollback hints supplied by the 310P frontend."""
+
+    rollback = False
+
+    def propose(self, sampled_token_ids: list[list[int]], *args, **kwargs) -> list[list[int]]:
+        # Fused steps supply proposals directly. A standard runner fallback
+        # cannot reconstruct MTP hidden states and must not replay stale drafts.
+        return [[] for _ in sampled_token_ids]
